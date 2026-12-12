@@ -70,23 +70,29 @@ OPENAI_MODEL=your-model-id
 
 AI chat needs `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. Point `OPENAI_BASE_URL` at any OpenAI-compatible provider that exposes `/models` and `/chat/completions` (OpenAI, OpenCode Zen, local gateways, etc.). Without these vars, chat returns `503`. The base URL and API key (the AI chat connection) can also be changed from **Settings** in the browser or desktop app; saving writes them to the backend's `.env` and new chat requests use them immediately. Only the local app may read or change them: requests must come from a loopback client with a loopback `Host` and, if present, a loopback `Origin`.
 
-On Windows, start both services in one terminal from the repository root:
+Start both dev servers in one terminal from the repository root.
 
-```powershell
-.\run-project.bat
+On Linux, run the Bash launcher, which uses `setsid` from util-linux:
+
+```bash
+./scripts/run-project.sh
 ```
 
-Both services share the terminal output. Press `Ctrl+C` to stop both.
-If either service exits, the launcher stops the other service too.
+On Windows, run in PowerShell:
+
+```powershell
+.\scripts\run-project.ps1
+```
+
+Open [http://localhost:5173](http://localhost:5173). Both services share the
+terminal output. Press `Ctrl+C` to stop both. If either service exits, the
+launcher stops the other service too.
 
 Alternatively, run the frontend and backend in separate terminals:
 
 ```bash
-cd frontend
-npm run dev                    # http://localhost:5173
-
-cd backend
-npm run dev                    # http://localhost:3001
+npm --prefix frontend run dev  # http://localhost:5173
+npm --prefix backend run dev   # http://localhost:3001
 ```
 
 The backend starts the FastAPI analysis service on port 8000 when needed.

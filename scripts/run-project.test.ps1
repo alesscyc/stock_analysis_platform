@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $fixture = Join-Path ([IO.Path]::GetTempPath()) ('stock-launcher-' + [guid]::NewGuid())
 $originalPath = $env:PATH
 try {
-    New-Item -ItemType Directory -Path $fixture, "$fixture/backend", "$fixture/frontend" | Out-Null
-    Copy-Item "$PSScriptRoot/run-project.ps1" $fixture
+    New-Item -ItemType Directory -Path $fixture, "$fixture/scripts", "$fixture/backend", "$fixture/frontend" | Out-Null
+    Copy-Item "$PSScriptRoot/run-project.ps1" "$fixture/scripts"
     Set-Content "$fixture/npm.cmd" '@echo off
 node "%~dp0server.cjs"'
     Set-Content "$fixture/server.cjs" @'
@@ -15,7 +15,7 @@ console.log(`${area} started`);
 setTimeout(() => process.exit(area === 'backend' ? 7 : 9), area === 'backend' ? 1500 : 10000);
 '@
     $env:PATH = "$fixture;$originalPath"
-    $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$fixture/run-project.ps1" 2>&1
+    $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$fixture/scripts/run-project.ps1" 2>&1
     if ($LASTEXITCODE -ne 7) { throw "Expected exit code 7; got $LASTEXITCODE. Output: $output" }
     foreach ($area in 'backend', 'frontend') {
         if (($output -join "`n") -notmatch "$area started") { throw "$area did not start" }

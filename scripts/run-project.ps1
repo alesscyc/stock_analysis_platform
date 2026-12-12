@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
 $servers = @()
 $exitCode = 1
 
@@ -7,7 +8,7 @@ try {
     Write-Host 'Press Ctrl+C to stop both services.'
     foreach ($area in 'backend', 'frontend') {
         $server = Start-Process -FilePath 'npm.cmd' -ArgumentList 'run', 'dev' `
-            -WorkingDirectory (Join-Path $PSScriptRoot $area) -NoNewWindow -PassThru
+            -WorkingDirectory (Join-Path $projectRoot $area) -NoNewWindow -PassThru
         # Keep the process handle open so Windows preserves its exit code.
         $null = $server.Handle
         $servers += $server
