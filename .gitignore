@@ -10,10 +10,6 @@ __pycache__/
 *.pyc
 analysis/model_cache/
 run-project.bat
-.understand-anything/dashboard*.log
-.understand-anything/dashboard.pid
-.understand-anything/intermediate/
-.understand-anything/.trash-*/
 .worktrees/
 .superpowers/
 docs/superpowers/plans/
@@ -23,7 +19,6 @@ skills-lock.json
 .cursor/
 .clinerules/
 .windsurf/
-.codegraph/
 electron/node_modules/
 electron/dist/
 electron/resources/
