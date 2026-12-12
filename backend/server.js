@@ -8,7 +8,7 @@ const cors = require('cors');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const { buildChatIbContext, parseChatResponse } = require('./chatSafety');
-const { readSettings, saveSettings, validateSettings } = require('./settingsEnv');
+const { SETTINGS_FIELDS, readSettings, saveSettings, validateSettings } = require('./settingsEnv');
 const { DEFAULT_PYTHON_SERVICE_URL, resolveBackendPort, pythonServeArgs } = require('./servicePorts');
 
 const IB = require('ib');
@@ -31,9 +31,11 @@ const ALLOWED_TIME_IN_FORCE = new Set(['DAY', 'GTC', 'IOC', 'FOK']);
 const TERMINAL_ORDER_STATUSES = new Set(['Filled', 'Cancelled', 'ApiCancelled', 'Rejected']);
 
 // Interactive Brokers Gateway portfolio cache
-const IB_HOST = process.env.IB_HOST;
-const IB_PORT = Number(process.env.IB_PORT);
-const IB_CLIENT_ID = Number(process.env.IB_CLIENT_ID);
+// Fall back to the same defaults the Settings page shows when backend/.env is absent.
+const settingOrDefault = key => process.env[key] || SETTINGS_FIELDS[key].default;
+const IB_HOST = settingOrDefault('IB_HOST');
+const IB_PORT = Number(settingOrDefault('IB_PORT'));
+const IB_CLIENT_ID = Number(settingOrDefault('IB_CLIENT_ID'));
 const IB_PORTFOLIO_SYNC_TIMEOUT_MS = Number(process.env.IB_PORTFOLIO_SYNC_TIMEOUT_MS) || 30000;
 const IB_ORDER_ID_WAIT_TIMEOUT_MS = Number(process.env.IB_ORDER_ID_WAIT_TIMEOUT_MS) || 15000;
 const IB_OPEN_ORDERS_SYNC_TIMEOUT_MS = Number(process.env.IB_OPEN_ORDERS_SYNC_TIMEOUT_MS) || 15000;
@@ -2229,12 +2231,21 @@ startPythonService();
 // the renderer and /api share an origin (no CORS, no absolute API URLs).
 app.use(express.static(path.join(__dirname, '../frontend/dist')));
 
+// Express 5 passes listen errors (e.g. EADDRINUSE) to this callback instead of
+// throwing, so check it rather than reporting a server that never started.
+const onListen = (err) => {
+  if (err) {
+    console.error(`[server] Could not listen on port ${port}: ${err.message}`);
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[server] Another process owns port ${port}. Set BACKEND_PORT (and VITE_API_PROXY_TARGET for the frontend) to use a free port.`);
+    }
+    process.exit(1);
+  }
+  console.log(`Server running at http://${BIND_HOST || 'localhost'}:${port}`);
+};
+
 if (BIND_HOST) {
-  app.listen(port, BIND_HOST, () => {
-    console.log(`Server running at http://${BIND_HOST}:${port}`);
-  });
+  app.listen(port, BIND_HOST, onListen);
 } else {
-  app.listen(port, () => {
-    console.log(`Server running at http://localhost:${port}`);
-  });
+  app.listen(port, onListen);
 }

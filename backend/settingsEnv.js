@@ -106,4 +106,4 @@ function saveSettings(envFile, input, allowedKeys) {
   return readSettings(envFile);
 }
 
-module.exports = { readSettings, saveSettings, updateEnvText, validateSettings };
+module.exports = { SETTINGS_FIELDS, readSettings, saveSettings, updateEnvText, validateSettings };
