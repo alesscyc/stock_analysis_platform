@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Launch, inspect, drive and tear down an isolated Stock Analysis Platform
+# instance for verification. Run from anywhere; paths resolve to the repo.
+#
+#   verify-stock up                 start backend(+FastAPI) and Vite on verify ports
+#   verify-stock doctor [--network] read-only health check of the current run
+#   verify-stock ab <args...>       agent-browser in this run's isolated session
+#   verify-stock open [path]        open the UI (default "/") in that session
+#   verify-stock chart-ready [SYM]  wait until the chart (for SYM) has fully loaded
+#   verify-stock proof <name>       screenshot + ARIA snapshot + console/errors
+#   verify-stock api <path>         GET http://127.0.0.1:$VITE/api/... (via proxy)
+#   verify-stock env                print this run's ports/dirs as shell exports
+#   verify-stock down               stop what `up` started; keep evidence
+#
+# Ports (override before `up`): VERIFY_BACKEND_PORT=3101 VERIFY_PYTHON_PORT=8101
+# VERIFY_VITE_PORT=5273. VERIFY_COPY_ENV=1 copies backend/.env (Finnhub/AI keys)
+# into the run's private env file; IB is always forced offline.
+set -uo pipefail
+
+SKILL_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="$(cd -- "$SKILL_DIR/../../.." && pwd)"
+ROOT="$REPO/.tmp/verify-stock"
+CURRENT="$ROOT/current"
+
+die() { echo "verify-stock: $*" >&2; exit 1; }
+log() { echo "verify-stock: $*" >&2; }
+
+load_run() {
+  [[ -f "$CURRENT" ]] || die "no active run (run: verify-stock up)"
+  # shellcheck disable=SC1090
+  source "$CURRENT"
+}
+
+ab_bin() {
+  if [[ -n "${AGENT_BROWSER_BIN:-}" ]]; then echo "$AGENT_BROWSER_BIN"; return; fi
+  if command -v agent-browser >/dev/null 2>&1 && agent-browser --version >/dev/null 2>&1; then
+    command -v agent-browser; return
+  fi
+  local root
+  root="$(npm root -g 2>/dev/null)/agent-browser/bin"
+  for cand in "$root/agent-browser-linux-x64" "$HOME/.npm-global/lib/node_modules/agent-browser/bin/agent-browser-linux-x64"; do
+    [[ -x "$cand" ]] && { echo "$cand"; return; }
+  done
+  die "agent-browser not found; install with: npm i -g agent-browser && agent-browser install (or set AGENT_BROWSER_BIN)"
+}
+
+port_listener() { # prints "pid" of the process listening on $1, empty if none
+  ss -ltnpH "sport = :$1" 2>/dev/null | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2
+}
+
+pgid_of() { ps -o pgid= -p "$1" 2>/dev/null | tr -d ' '; }
+
+wait_http() { # url timeout_s
+  local url="$1" deadline=$((SECONDS + $2))
+  while (( SECONDS < deadline )); do
+    curl -fsS -o /dev/null --max-time 2 "$url" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+cmd_up() {
+  if [[ -f "$CURRENT" ]]; then
+    load_run
+    die "run $RUN_ID is already active; use it, or run: verify-stock down"
+  fi
+  local bport="${VERIFY_BACKEND_PORT:-3101}" pport="${VERIFY_PYTHON_PORT:-8101}" vport="${VERIFY_VITE_PORT:-5273}"
+  for p in "$bport" "$pport" "$vport"; do
+    local holder; holder="$(port_listener "$p")"
+    [[ -z "$holder" ]] || die "port $p is in use by pid $holder ($(ps -o comm= -p "$holder")); refusing to share it. Pick other VERIFY_*_PORT values."
+  done
+  [[ -d "$REPO/frontend/node_modules" && -d "$REPO/backend/node_modules" ]] || die "run npm install in frontend/ and backend/ first"
+
+  local id; id="$(date +%Y%m%d-%H%M%S)-$$"
+  local run="$ROOT/runs/$id" ev="$ROOT/evidence/$id"
+  mkdir -p "$run/model_cache" "$ev"
+  : > "$run/backend.env"
+  if [[ "${VERIFY_COPY_ENV:-0}" == 1 && -f "$REPO/backend/.env" ]]; then
+    grep -vE '^\s*IB_' "$REPO/backend/.env" > "$run/backend.env"
+  fi
+
+  # IB_* are process env, which dotenv never overrides: the instance can never
+  # reach a real Gateway/TWS, so Paper Mode is active and no live order can route.
+  ( cd "$REPO/backend" && BACKEND_PORT="$bport" PYTHON_SERVICE_URL="http://127.0.0.1:$pport" \
+      ENV_FILE="$run/backend.env" MODEL_CACHE_DIR="$run/model_cache" \
+      IB_HOST=127.0.0.1 IB_PORT=9 IB_CLIENT_ID=917 \
+      exec setsid node server.js ) </dev/null >"$run/backend.log" 2>&1 &
+  local bpid=$!
+  ( cd "$REPO/frontend" && VITE_API_PROXY_TARGET="http://127.0.0.1:$bport" \
+      exec setsid ./node_modules/.bin/vite --host 127.0.0.1 --port "$vport" --strictPort ) \
+      </dev/null >"$run/vite.log" 2>&1 &
+  local vpid=$!
+
+  cat > "$CURRENT" <<EOF
+RUN_ID=$id
+RUN_DIR=$run
+EVIDENCE_DIR=$ev
+BACKEND_PORT=$bport
+PYTHON_PORT=$pport
+VITE_PORT=$vport
+BACKEND_PID=$bpid
+VITE_PID=$vpid
+AB_SESSION=verify-stock-$id
+UI_URL=http://127.0.0.1:$vport
+GIT_REV=$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- . ':!.agents' 2>/dev/null || echo -dirty)
+EOF
+  log "starting run $id (logs in $run)"
+  wait_http "http://127.0.0.1:$bport/api/ib/status" 30 || { tail -20 "$run/backend.log" >&2; die "backend did not answer on :$bport (run: verify-stock down)"; }
+  wait_http "http://127.0.0.1:$pport/openapi.json" 90 || { tail -20 "$run/backend.log" >&2; die "FastAPI did not answer on :$pport (run: verify-stock down)"; }
+  wait_http "http://127.0.0.1:$vport/" 30 || { tail -20 "$run/vite.log" >&2; die "Vite did not answer on :$vport (run: verify-stock down)"; }
+  log "ready: UI http://127.0.0.1:$vport  API :$bport  FastAPI :$pport"
+  cmd_env
+}
+
+cmd_env() {
+  load_run
+  sed 's/^/export VERIFY_/' "$CURRENT"
+}
+
+cmd_doctor() {
+  load_run
+  local ok=1 rev
+  check() { if eval "$2"; then echo "ok    $1"; else echo "FAIL  $1"; ok=0; fi; }
+  echo "run $RUN_ID  rev $GIT_REV  evidence $EVIDENCE_DIR"
+  rev="$(git -C "$REPO" rev-parse --short HEAD)"
+  [[ "$GIT_REV" == "$rev"* ]] || echo "WARN  HEAD is now $rev; run started at $GIT_REV (restart to verify new code)"
+  check "backend pid $BACKEND_PID alive" "kill -0 $BACKEND_PID 2>/dev/null"
+  check "vite pid $VITE_PID alive" "kill -0 $VITE_PID 2>/dev/null"
+  for pair in "backend:$BACKEND_PORT:$BACKEND_PID" "fastapi:$PYTHON_PORT:$BACKEND_PID" "vite:$VITE_PORT:$VITE_PID"; do
+    IFS=: read -r name port owner <<<"$pair"
+    local holder; holder="$(port_listener "$port")"
+    check "$name :$port owned by this run" "[[ -n '$holder' && \"\$(pgid_of $holder)\" == \"\$(pgid_of $owner)\" ]]"
+  done
+  check "FastAPI answers /openapi.json" "curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:$PYTHON_PORT/openapi.json"
+  local st; st="$(curl -fsS --max-time 3 "$UI_URL/api/ib/status" 2>/dev/null)"
+  check "Vite proxies /api to this backend ($st)" "[[ -n '$st' ]]"
+  check "IB is offline (Paper Mode only)" "[[ '$st' == *'\"connected\":false'* ]]"
+  if [[ "${1:-}" == "--network" ]]; then
+    check "Yahoo data reachable (/api/price/AAPL)" "curl -fsS -o /dev/null --max-time 30 $UI_URL/api/price/AAPL"
+  fi
+  (( ok )) && echo "doctor: healthy" || { echo "doctor: UNHEALTHY (logs: $RUN_DIR/*.log)"; return 1; }
+}
+
+cmd_ab() {
+  load_run
+  "$(ab_bin)" --session "$AB_SESSION" "$@"
+}
+
+cmd_open() {
+  load_run
+  # At the default 1280x577 the floating "AI Chat" shell covers the bottom of
+  # the right sidebar and swallows clicks on Place Order / Run Backtest.
+  cmd_ab open "$UI_URL${1:-/}" && cmd_ab set viewport 1440 1000 >/dev/null && cmd_ab wait --load networkidle
+}
+
+# Charts load progressively (recent 500 bars, then AI signal and older history).
+# Waits until SYMBOL (optional) is shown and no load is still in flight, then
+# prints the top bar; exits 1 on a DEMO badge or a load warning.
+cmd_chart_ready() {
+  load_run
+  local sym="${1:-}" fn tries=0
+  fn="(()=>{const s=document.querySelector('.instrument-symbol')?.textContent;if(!s||('$sym'&&s!=='$sym'))return false;if(!document.querySelector('.app-topbar')?.innerText.includes('DATA POINTS'))return false;return ![...document.querySelectorAll('.chart-load-status span')].some(e=>!e.classList.contains('is-warning'))})()"
+  until cmd_ab wait --fn "$fn" >/dev/null 2>&1; do
+    (( ++tries < 4 )) || { log "chart not ready after ~100 s"; cmd_ab eval "document.querySelector('.app-topbar')?.innerText.replace(/\n/g,' | ')"; return 1; }
+  done
+  local bar warn
+  bar="$(cmd_ab eval "document.querySelector('.app-topbar').innerText.replace(/\n/g,' | ')")"
+  warn="$(cmd_ab eval "[...document.querySelectorAll('.chart-load-status .is-warning')].map(e=>e.textContent).join('; ')")"
+  echo "$bar"
+  [[ "$bar" != *"| DEMO |"* ]] || { log "DEMO badge: the app fell back to mock data"; return 1; }
+  [[ "$warn" == '""' || -z "$warn" ]] || { log "load warning: $warn"; return 1; }
+}
+
+cmd_proof() {
+  load_run
+  local name="${1:?usage: verify-stock proof <name>}" dir="$EVIDENCE_DIR"
+  mkdir -p "$(dirname "$dir/$name")"
+  cmd_ab screenshot "$dir/$name.png" >/dev/null
+  cmd_ab snapshot > "$dir/$name.aria.txt"
+  { echo "## url"; cmd_ab get url; echo "## console"; cmd_ab console; echo "## errors"; cmd_ab errors; } > "$dir/$name.console.txt" 2>&1
+  echo "$dir/$name.png"
+  echo "$dir/$name.aria.txt"
+  echo "$dir/$name.console.txt"
+}
+
+cmd_api() {
+  load_run
+  curl -sS --max-time 60 -w '\nHTTP %{http_code}\n' "$UI_URL/api/${1#/api/}"
+}
+
+cmd_down() {
+  [[ -f "$CURRENT" ]] || { log "no active run"; return 0; }
+  load_run
+  "$(ab_bin)" --session "$AB_SESSION" close >/dev/null 2>&1 || true
+  for pid in "$BACKEND_PID" "$VITE_PID"; do
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  done
+  local deadline=$((SECONDS + 10))
+  while (( SECONDS < deadline )); do
+    kill -0 "$BACKEND_PID" 2>/dev/null || kill -0 "$VITE_PID" 2>/dev/null || break
+    sleep 0.3
+  done
+  for pid in "$BACKEND_PID" "$VITE_PID"; do kill -KILL -- "-$pid" 2>/dev/null || true; done
+  for p in "$BACKEND_PORT" "$PYTHON_PORT" "$VITE_PORT"; do
+    local holder; holder="$(port_listener "$p")"
+    [[ -z "$holder" ]] || log "WARN port $p still held by pid $holder"
+  done
+  cp "$RUN_DIR"/*.log "$EVIDENCE_DIR"/ 2>/dev/null || true
+  rm -rf -- "$RUN_DIR"
+  rm -f -- "$CURRENT"
+  log "stopped run $RUN_ID; evidence kept in $EVIDENCE_DIR"
+}
+
+case "${1:-}" in
+  up) shift; cmd_up "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  ab) shift; cmd_ab "$@" ;;
+  open) shift; cmd_open "$@" ;;
+  chart-ready) shift; cmd_chart_ready "$@" ;;
+  proof) shift; cmd_proof "$@" ;;
+  api) shift; cmd_api "$@" ;;
+  env) shift; cmd_env ;;
+  down) shift; cmd_down ;;
+  *) sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
