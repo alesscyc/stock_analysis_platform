@@ -19,7 +19,9 @@
 /**
  * @typedef {Object} PricePattern
  * @property {string} id
- * @property {'double-bottom'|'double-top'} type
+ * @property {string} type e.g. 'double-bottom', 'head-shoulders', 'bull-flag'
+ * @property {string} nameKey Translation key for the label.
+ * @property {'bullish'|'bearish'} direction Decides label placement (bullish below, bearish above).
  * @property {'pending'|'confirmed'|'failed'} status
  * @property {number} startIndex
  * @property {string} color
@@ -253,6 +255,7 @@ function toPricePattern(pattern) {
     id: pattern.id,
     type: pattern.type,
     nameKey: isTop ? 'patternDoubleTop' : 'patternDoubleBottom',
+    direction: isTop ? 'bearish' : 'bullish',
     status: pattern.status,
     startIndex: first.index,
     color: isTop ? '#ef5350' : '#26a69a',

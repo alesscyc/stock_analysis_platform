@@ -1,53 +1,41 @@
 import { detectDoubleBottoms, detectDoubleTops } from './doubleReversal'
 import { detectHeadShoulders, detectInverseHeadShoulders } from './headShoulders'
+import { detectBullFlags, detectBearFlags } from './flags'
+import { keepBestPerOverlap } from './patternOverlap'
 
 export { detectDoubleBottoms, detectDoubleTops } from './doubleReversal'
 export { detectHeadShoulders, detectInverseHeadShoulders } from './headShoulders'
+export { detectBullFlags, detectBearFlags } from './flags'
 
 const PRICE_PATTERN_DETECTORS = [
   detectDoubleBottoms,
   detectDoubleTops,
   detectHeadShoulders,
   detectInverseHeadShoulders,
+  detectBullFlags,
+  detectBearFlags,
 ]
 
-function patternSpan(p) {
-  const pts = p.lines?.find(line => line.style === 'status')?.points
-  if (pts?.length) {
-    const idxs = pts.map(pt => pt.index).filter(i => Number.isFinite(i))
-    if (idxs.length) return { start: Math.min(...idxs), end: Math.max(...idxs) }
-  }
-  return { start: p.startIndex ?? 0, end: p.startIndex ?? 0 }
-}
+const CONTINUATION_TYPES = new Set(['bull-flag', 'bear-flag'])
 
-function overlaps(a, b) {
-  return a.start <= b.end && a.end >= b.start
-}
+const isContinuation = p => CONTINUATION_TYPES.has(p.type)
 
-/** Prefer confirmed, then pending, then failed; then shorter span. */
-function patternScore(p) {
-  const statusRank = p.status === 'confirmed' ? 0 : p.status === 'pending' ? 1 : 2
-  const { start, end } = patternSpan(p)
-  return statusRank * 1e6 + (end - start)
-}
-
-/** Cross-type: one winner per overlapping time span. */
+/**
+ * One winner per overlapping time span, judged separately for Reversal
+ * patterns (across their types) and Continuation patterns (flags), so a flag
+ * can coexist with the reversal it grew out of.
+ */
 export function dedupeOverlappingPatterns(patterns) {
-  const ranked = [...patterns].sort((a, b) => {
-    const diff = patternScore(a) - patternScore(b)
-    return diff !== 0 ? diff : (a.startIndex ?? 0) - (b.startIndex ?? 0)
-  })
-  const kept = []
-  for (const p of ranked) {
-    const span = patternSpan(p)
-    if (kept.some(k => overlaps(span, patternSpan(k)))) continue
-    kept.push(p)
-  }
-  return kept.sort((a, b) => (a.startIndex ?? 0) - (b.startIndex ?? 0))
+  return [
+    ...keepBestPerOverlap(patterns.filter(p => !isContinuation(p))),
+    ...keepBestPerOverlap(patterns.filter(isContinuation)),
+  ].sort((a, b) => (a.startIndex ?? 0) - (b.startIndex ?? 0))
 }
 
 export function detectPricePatterns(data, options) {
   return dedupeOverlappingPatterns(
-    PRICE_PATTERN_DETECTORS.flatMap(detect => detect(data, options)),
+    PRICE_PATTERN_DETECTORS
+      .flatMap(detect => detect(data, options))
+      .filter(p => !(isContinuation(p) && p.status === 'failed')),
   )
 }

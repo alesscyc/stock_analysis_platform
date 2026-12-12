@@ -103,6 +103,7 @@ function toPricePattern(pattern) {
     id: pattern.id,
     type: pattern.type,
     nameKey: isClassic ? 'patternHeadShoulders' : 'patternInverseHeadShoulders',
+    direction: isClassic ? 'bearish' : 'bullish',
     status: pattern.status,
     startIndex: pattern.ls.index,
     color: isClassic ? '#ef5350' : '#26a69a',

@@ -88,10 +88,12 @@ export function createPricePatternPrimitive() {
                 const failed = pattern.status === 'failed'
                 const lineColor = pattern.color
 
-                const area = pattern.lines.find(line => line.style === 'status')
-                  ?.points.map(point => coordinates(point.time, point.price))
+                const area = pattern.lines
+                  .filter(line => line.style === 'status')
+                  .flatMap(line => line.points)
+                  .map(point => coordinates(point.time, point.price))
                 let areaBounds = null
-                if (area?.every(Boolean)) {
+                if (area.length && area.every(Boolean)) {
                   const xs = area.map(point => point.x)
                   const ys = area.map(point => point.y)
                   const left = Math.min(...xs)
@@ -129,8 +131,7 @@ export function createPricePatternPrimitive() {
                 }
 
                 if (areaBounds) {
-                  const labelAtBottom = pattern.type.includes('bottom')
-                    || pattern.type.includes('inverse')
+                  const labelAtBottom = pattern.direction === 'bullish'
                   drawLabel(
                     ctx,
                     (areaBounds.left + areaBounds.right) / 2,
