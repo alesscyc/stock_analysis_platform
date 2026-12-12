@@ -61,7 +61,7 @@ copy(path.join(frontendDir, 'dist'), path.join(resourcesDir, 'frontend', 'dist')
 // deps so clean builds never depend on the developer's node_modules.
 const stagedBackend = path.join(resourcesDir, 'backend');
 ensure(stagedBackend);
-for (const file of ['server.js', 'chatSafety.js', 'settingsEnv.js', 'package.json', 'package-lock.json']) {
+for (const file of ['server.js', 'chatSafety.js', 'settingsEnv.js', 'servicePorts.js', 'package.json', 'package-lock.json']) {
   copy(path.join(backendDir, file), path.join(stagedBackend, file));
 }
 run('npm ci --omit=dev', stagedBackend);

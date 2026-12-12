@@ -9,11 +9,12 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const { buildChatIbContext, parseChatResponse } = require('./chatSafety');
 const { readSettings, saveSettings, validateSettings } = require('./settingsEnv');
+const { DEFAULT_PYTHON_SERVICE_URL, resolveBackendPort, pythonServeArgs } = require('./servicePorts');
 
 const IB = require('ib');
 
 const app = express();
-const port = 3001;
+const port = resolveBackendPort(process.env);
 
 // Desktop mode (packaged Electron app): bind loopback only and skip the
 // permissive CORS used for the browser-based web workflow.
@@ -41,7 +42,7 @@ const IB_OPEN_ORDERS_SYNC_TIMEOUT_MS = Number(process.env.IB_OPEN_ORDERS_SYNC_TI
 const FINNHUB_KEY = process.env.FINNHUB_KEY;
 
 // Python FastAPI microservice URL
-const PYTHON_SERVICE_URL = process.env.PYTHON_SERVICE_URL || 'http://127.0.0.1:8000';
+const PYTHON_SERVICE_URL = process.env.PYTHON_SERVICE_URL || DEFAULT_PYTHON_SERVICE_URL;
 
 // OpenAI-compatible chat API. The connection (URL and key) can be replaced at
 // runtime; each request snapshots it so a save never mixes old and new values.
@@ -2176,8 +2177,8 @@ function startPythonService() {
   // Packaged desktop apps ship a PyInstaller bundle via PYTHON_SERVICE_EXE;
   // otherwise fall back to the virtualenv, or the system Python (dev mode).
   pythonProcess = PYTHON_SERVICE_EXE
-    ? spawn(PYTHON_SERVICE_EXE, ['serve'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-    : spawn(DEV_PYTHON || 'python', [PYTHON_SCRIPT, 'serve'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    ? spawn(PYTHON_SERVICE_EXE, ['serve', ...pythonServeArgs(PYTHON_SERVICE_URL)], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    : spawn(DEV_PYTHON || 'python', [PYTHON_SCRIPT, 'serve', ...pythonServeArgs(PYTHON_SERVICE_URL)], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
 
   pythonProcess.stdout.on('data', (data) => {
     process.stdout.write(`[python-service] ${data}`);

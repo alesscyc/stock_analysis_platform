@@ -97,6 +97,12 @@ npm --prefix backend run dev   # http://localhost:3001
 
 The backend starts the FastAPI analysis service on port 8000 when needed.
 
+If those ports are taken, override them: `BACKEND_PORT=3101` moves Express,
+`PYTHON_SERVICE_URL=http://127.0.0.1:8101` moves the FastAPI service the backend
+starts and calls, and `VITE_API_PROXY_TARGET=http://127.0.0.1:3101` points the
+Vite `/api` proxy at the moved backend (start Vite with `-- --port <n>` to move
+the UI too).
+
 ## API
 
 | Method | Endpoint | Purpose |
