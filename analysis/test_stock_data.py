@@ -11,6 +11,18 @@ import numpy as np
 import pandas as pd
 
 import stock_data
+from ohlcv_store import OhlcvStore
+
+
+class IsolatedStoreTest(unittest.TestCase):
+    """Each test starts with an empty OHLCV store of its own."""
+
+    def setUp(self):
+        store = OhlcvStore(':memory:')
+        patcher = patch.object(stock_data, '_ohlcv_store', store)
+        patcher.start()
+        self.addCleanup(store.close)
+        self.addCleanup(patcher.stop)
 
 
 class FakeTicker:
@@ -38,7 +50,7 @@ class FakeTicker:
         return frame.copy()
 
 
-class StockHistoryWindowTest(unittest.TestCase):
+class StockHistoryWindowTest(IsolatedStoreTest):
     @patch.object(stock_data.yf, 'Ticker', return_value=FakeTicker())
     def test_daily_screener_fields_do_not_require_prediction(self, _ticker):
         with patch.object(stock_data, 'train_random_forest_model') as train:
@@ -92,7 +104,7 @@ class IncompleteBarTicker(FakeTicker):
         self.frame.iloc[-1, self.frame.columns.get_indexer(['Open', 'High', 'Low', 'Close'])] = np.nan
 
 
-class IncompleteBarJsonTest(unittest.TestCase):
+class IncompleteBarJsonTest(IsolatedStoreTest):
     @patch.object(stock_data.yf, 'Ticker', return_value=IncompleteBarTicker())
     def test_history_drops_nan_ohlc_bar(self, _ticker):
         rows = stock_data.get_stock_price_history(
@@ -108,7 +120,7 @@ class IncompleteBarJsonTest(unittest.TestCase):
         self.assertTrue(np.isfinite(result['price']))
 
 
-class BacktestWorkerTest(unittest.TestCase):
+class BacktestWorkerTest(IsolatedStoreTest):
     @patch.object(stock_data.yf, 'Ticker', return_value=FakeTicker())
     def test_valid_strategy_produces_finite_results(self, _ticker):
         result = stock_data.run_backtest('TEST', {
@@ -175,7 +187,7 @@ class PredictionProbabilityTest(unittest.TestCase):
                 json.dumps(result, allow_nan=False)
 
 
-class ModelTrainingTest(unittest.TestCase):
+class ModelTrainingTest(IsolatedStoreTest):
     @patch.object(stock_data.yf, 'Ticker', return_value=FakeTicker())
     @patch.object(stock_data, '_get_cached_model', return_value=None)
     def test_unknown_labels_are_excluded_and_training_has_a_horizon_gap(self, *_mocks):
@@ -202,6 +214,27 @@ class ModelTrainingTest(unittest.TestCase):
         last_train_bar = int(fit.call_args.args[0][-1, feature_index])
         first_test_bar = int(predict.call_args_list[-1].args[0][0, feature_index])
         self.assertLess(rows[last_train_bar + 22]['Date'], rows[first_test_bar]['Date'])
+
+
+    @patch.object(stock_data.yf, 'Ticker', return_value=FakeTicker())
+    def test_a_historical_window_never_sees_prices_after_its_end(self, _ticker):
+        windowed = dict(auto_predict=True, include_market_cap=False, start_date='2024-06-03', end_date='2025-01-02')
+        trained = {'model_data': {}, 'test_accuracy': 1.0}
+        with patch.object(stock_data, 'train_random_forest_model', return_value=trained) as train, \
+             patch.object(stock_data, 'predict_stock_recommendation', return_value={'error': 'skip'}), \
+             patch.object(stock_data, '_get_cached_model', return_value={'model_data': 'knows the future'}) as cached, \
+             patch.object(stock_data, '_set_cached_model') as store, \
+             patch.object(sys, 'stderr', io.StringIO()):
+            rows = stock_data.get_stock_price_history('TEST', **windowed)
+        rows = [row for row in rows if 'Date' in row]
+        self.assertEqual((rows[0]['Date'], rows[-1]['Date']), ('2024-06-03', '2025-01-01'))
+        self.assertTrue(all(row['Label'] is None for row in rows[-22:]))
+        self.assertIsNotNone(rows[-23]['Label'])
+        self.assertIsNotNone(rows[0]['200MA'])
+        # Models are cached per symbol for today's prediction, whatever the window.
+        train.assert_called_once()
+        cached.assert_not_called()
+        store.assert_not_called()
 
 
 class ModelCacheTest(unittest.TestCase):

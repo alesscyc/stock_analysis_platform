@@ -30,7 +30,7 @@ Isolation built into `up`, so a run never touches the user's own dev instance or
 
 - Ports 3101/8101/5273, not the user's 3001/8000/5173. Override with `VERIFY_BACKEND_PORT`, `VERIFY_PYTHON_PORT`, `VERIFY_VITE_PORT` before `up`. `up` refuses if any port is already in use. It never takes over or kills a process it didn't start. (On this machine an unrelated service holds :3001, so the default dev ports can't be used anyway.)
 - **IB is forced offline** (`IB_HOST=127.0.0.1 IB_PORT=9` as process env, which `backend/.env` can't override). The app sits in Paper Mode and no order can reach a real Gateway/TWS. Never remove this.
-- Private `ENV_FILE` (empty by default) and `MODEL_CACHE_DIR` under the run dir, so AI-connection saves and retrained models don't land in `backend/.env` or `analysis/model_cache/`. `VERIFY_COPY_ENV=1 $V up` copies `backend/.env` minus `IB_*` lines when you need Finnhub autocomplete or AI chat.
+- Private `ENV_FILE` (empty by default), `MODEL_CACHE_DIR` and `OHLCV_CACHE_DIR` under the run dir, so AI-connection saves and retrained models don't land in `backend/.env` or `analysis/model_cache/`. `VERIFY_COPY_ENV=1 $V up` copies `backend/.env` minus `IB_*` lines when you need Finnhub autocomplete or AI chat.
 - Browser: each run gets its own agent-browser session (`verify-stock-<run id>`), a fresh profile with empty localStorage. The user's real browser state (watchlist, drawings, paper account) is never touched.
 
 Only one run is active at a time (state file `.tmp/verify-stock/current`). For a second concurrent instance, use a separate worktree with different `VERIFY_*_PORT` values.

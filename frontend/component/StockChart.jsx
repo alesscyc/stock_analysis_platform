@@ -13,7 +13,10 @@ import {
 import './StockChart.css';
 import { useTranslation } from '../src/i18n/useTranslation';
 import { createDrawingsPrimitive, loadDrawings, saveDrawings } from './drawings';
-import { detectPricePatterns } from './pricePatterns';
+import { detectPricePatternsWhenIdle } from './pricePatterns';
+import { detectSwingZones } from './swingZones';
+import { afterPaint } from '../src/afterPaint';
+import { loadWatchlist, saveWatchlist } from '../src/watchlist';
 import { createPricePatternPrimitive } from './pricePatternChart';
 
 const TWO_POINT_TOOLS = new Set(['trendline', 'ray', 'rect', 'pricerange']);
@@ -323,38 +326,48 @@ function backtestActionsToMarkers(actions, validTimes) {
     .filter(Boolean);
 }
 
-const WATCHLIST_STORAGE_KEY = 'stockai-watchlist';
-
-function loadWatchlist() {
-  try {
-    const raw = localStorage.getItem(WATCHLIST_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    // Migrate old string format to object format
-    return parsed.map(item => {
-      if (typeof item === 'string') {
-        return { symbol: item, description: '' };
-      }
-      return item;
-    }).filter(item => item && item.symbol);
-  } catch {
-    return [];
-  }
-}
-
-function saveWatchlist(list) {
-  localStorage.setItem(WATCHLIST_STORAGE_KEY, JSON.stringify(list));
-}
-
 const NO_PAPER_ORDERS = [];
+const NO_OVERLAYS = [];
 
-function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange, aiPrediction, onTradeClick, onOrderPriceDrag, orderModification, orderPreview, onPreviewPriceDrag, ibConnected, tradingEnabled = ibConnected, accountMode = 'live', paperPosition = null, paperOrders = NO_PAPER_ORDERS, ordersRefreshToken, backtestTrades }) {
+// lightweight-charts re-indexes every candle for each series it is given, so
+// the canvas holds a recent window until the view comes this near its left edge.
+const WINDOW_CANDLES = 600;
+const WINDOW_EDGE = 150;
+
+// Index of the first candle at or after a time.
+function firstIndexFrom(candles, time) {
+  let low = 0;
+  let high = candles.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (candles[middle].time < time) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+// How many bars a view moves when `before` is replaced by `after`, judged by the
+// newest visible candle they share; null when they share none.
+function viewShift(before, after, { from, to }) {
+  const oldest = Math.max(0, Math.min(Math.floor(from), before.length - 1));
+  for (let i = Math.min(Math.floor(to), before.length - 1); i >= oldest; i--) {
+    const index = firstIndexFrom(after, before[i].time);
+    if (after[index]?.time === before[i].time) return index - i;
+  }
+  return null;
+}
+
+const slicePoints = (points, time) => {
+  const from = firstIndexFrom(points, time);
+  return from === 0 ? points : points.slice(from);
+};
+
+function StockChart({ stockData, loading = false, stockSymbol, currentInterval, onIntervalChange, aiPrediction, onTradeClick, onOrderPriceDrag, orderModification, orderPreview, onPreviewPriceDrag, ibConnected, tradingEnabled = ibConnected, accountMode = 'live', paperPosition = null, paperOrders = NO_PAPER_ORDERS, ordersRefreshToken, backtestTrades }) {
   const containerRef = useRef(null);
   const chartRef     = useRef(null);
-  const dataContextRef = useRef(null);
+  const renderedRef  = useRef(null); // { context, candles } on screen
   const onOrderPriceDragRef = useRef(onOrderPriceDrag);
-  const dragOrderRef = useRef(null);
+  const dragOrderRef = useRef(null); // { order, stockSymbol, accountMode }
   const dragPreviewRef = useRef(null);
   const previewDragContextRef = useRef(null);
 
@@ -465,13 +478,21 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
   }, [cancelDrawing, selectedDrawing]);
 
   useEffect(() => {
-    previewDragContextRef.current = { orderPreview, onPreviewPriceDrag, stockSymbol };
+    previewDragContextRef.current = { orderPreview, onPreviewPriceDrag, stockSymbol, accountMode };
     if (!orderPreview || orderPreview.symbol !== stockSymbol) {
       dragPreviewRef.current = null;
       chartRef.current?.applyOptions({ handleScroll: !activeToolRef.current });
       containerRef.current?.classList.remove('dragging-order-line');
     }
-  }, [orderPreview, onPreviewPriceDrag, stockSymbol]);
+  }, [orderPreview, onPreviewPriceDrag, stockSymbol, accountMode]);
+
+  // An order being dragged belongs to the symbol and account it was grabbed in.
+  useEffect(() => () => {
+    if (!dragOrderRef.current) return;
+    dragOrderRef.current = null;
+    chartRef.current?.applyOptions({ handleScroll: !activeToolRef.current });
+    containerRef.current?.classList.remove('dragging-order-line');
+  }, [accountMode, stockSymbol]);
 
   useEffect(() => {
     onOrderPriceDragRef.current = onOrderPriceDrag;
@@ -516,6 +537,14 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
     setIbPosition(paperPosition);
     setSymbolOrders(paperOrders);
   }, [accountMode, paperOrders, paperPosition]);
+
+  // The chart outlives a symbol switch, so another symbol's live position and
+  // draggable orders must go before the new ones arrive.
+  useEffect(() => {
+    if (accountMode !== 'live') return;
+    setIbPosition(null);
+    setSymbolOrders([]);
+  }, [accountMode, stockSymbol]);
 
   // ── Fetch IB portfolio position and orders for current symbol ──
   useEffect(() => {
@@ -577,6 +606,7 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
     const candle  = [];
     const volume  = [];
     const ma      = Object.fromEntries(MA_CONFIG.map(m => [m.key, []]));
+    const vol20ma = [];
 
     for (const item of stockData) {
       const time  = toChartDate(item.Date);
@@ -612,109 +642,62 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
           if (!isNaN(v)) ma[key].push({ time, value: v });
         }
       }
-    }
-
-    // Compute 20-period SMA of volume
-    const vol20ma = [];
-    const PERIOD = 20;
-    for (let i = 0; i < volume.length; i++) {
-      if (i < PERIOD - 1) continue;
-      let sum = 0;
-      for (let j = i - PERIOD + 1; j <= i; j++) sum += volume[j].value;
-      vol20ma.push({ time: volume[i].time, value: Math.round(sum / PERIOD) });
+      if (item.vol20MA != null) vol20ma.push({ time, value: Math.round(item.vol20MA) });
     }
 
     return { candleData: candle, volumeData: volume, maData: ma, vol20maData: vol20ma };
   }, [stockData]);
 
-  const pricePatterns = useMemo(() => {
-    if (!candleData.length || currentInterval !== '1d') return [];
+  // ── Overlays: only while visible, and only after the candles are painted ──
+  const chartContext = `${stockSymbol}-${currentInterval}`;
+  const [patternResult, setPatternResult] = useState(null);
+  const [swingResult, setSwingResult] = useState(null);
 
-    const candles = candleData.map((c, i) => ({
-      ...c,
-      volume: volumeData[i]?.value ?? 0,
-    }));
+  useEffect(() => {
+    if (!pricePatternVisibility || !candleData.length || currentInterval !== '1d') return;
+    return detectPricePatternsWhenIdle(
+      () => candleData.map((c, i) => ({ ...c, volume: volumeData[i].value })),
+      patterns => setPatternResult({ context: chartContext, patterns }),
+    );
+  }, [pricePatternVisibility, candleData, volumeData, currentInterval, chartContext]);
 
-    return detectPricePatterns(candles);
-  }, [candleData, volumeData, currentInterval]);
+  useEffect(() => {
+    if (!swingVisibility || !candleData.length) return;
+    return afterPaint(() => setSwingResult({ context: chartContext, zones: detectSwingZones(candleData) }));
+  }, [swingVisibility, candleData, chartContext]);
+
+  // Results for another symbol or interval stay hidden until replaced.
+  const pricePatterns = patternResult?.context === chartContext ? patternResult.patterns : NO_OVERLAYS;
+  const swingZones = swingResult?.context === chartContext ? swingResult.zones : NO_OVERLAYS;
+
+  // ── Candle window handed to the canvas ───────────────────
+  const [fullContext, setFullContext] = useState(null); // context whose older candles were reached
+  const chartContextRef = useRef(chartContext);
+  const feedingRef = useRef(false);
+  useEffect(() => { chartContextRef.current = chartContext; }, [chartContext]);
+
+  // The window only ever grows to the left: whatever the user is looking at was
+  // in it, and stays in it however many new candles arrive.
+  const [windowFrom, setWindowFrom] = useState({ context: null, time: null });
+  const windowStart = useMemo(() => {
+    if (!candleData.length || fullContext === chartContext) return '';
+    // A drawing needs the candles it is anchored to.
+    return drawings.flatMap(d => [d.start?.time, d.end?.time])
+      .concat(windowFrom.context === chartContext ? windowFrom.time : null)
+      .filter(Boolean)
+      .reduce((oldest, time) => (time < oldest ? time : oldest), candleData[Math.max(0, candleData.length - WINDOW_CANDLES)].time);
+  }, [candleData, chartContext, fullContext, drawings, windowFrom]);
+  if (windowStart && (windowFrom.context !== chartContext || windowFrom.time !== windowStart)) {
+    setWindowFrom({ context: chartContext, time: windowStart });
+  }
+
+  const shownCandles = useMemo(() => slicePoints(candleData, windowStart), [candleData, windowStart]);
 
   const backtestMarkers = useMemo(() => {
     if (!backtestTrades?.length) return [];
-    const validTimes = new Set(candleData.map(c => c.time));
+    const validTimes = new Set(shownCandles.map(c => c.time));
     return backtestActionsToMarkers(backtestTrades, validTimes);
-  }, [backtestTrades, candleData]);
-
-  // ── Swing boxes: pivot high → first candle that meets or exceeds that pivot high ──
-  const SWING_WINDOW = 3; // ±3 bars for local extrema
-  const swingZones = useMemo(() => {
-    if (!candleData || candleData.length < SWING_WINDOW * 2 + 1) return [];
-
-    // ── STEP 1: Detect pivot highs ──
-    const swingHighs = [];
-
-    const startIndex = Math.max(SWING_WINDOW, candleData.length - 365);
-    for (let i = startIndex; i < candleData.length - SWING_WINDOW; i++) {
-      const current = candleData[i];
-      let isSwingHigh = true;
-
-      for (let j = i - SWING_WINDOW; j <= i + SWING_WINDOW; j++) {
-        if (j === i) continue;
-        if (candleData[j].high >= current.high) isSwingHigh = false;
-      }
-
-      if (isSwingHigh) swingHighs.push({ index: i, time: current.time, price: current.high });
-    }
-
-    // Sort chronologically
-    swingHighs.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0);
-
-    // ── STEP 2: Build non-overlapping boxes ──
-    // A new box only starts once the previous box has closed (its end index is reached).
-    const zones = [];
-    let nextAllowedIndex = 0; // no new pivot before this index
-
-    for (const pivot of swingHighs) {
-      // Skip pivots that fall inside an active (unclosed) box
-      if (pivot.index < nextAllowedIndex) continue;
-
-      // Find the first subsequent candle with high >= pivot price
-      let endCandle = null;
-      let endIndex = -1;
-      for (let j = pivot.index + 1; j < candleData.length; j++) {
-        if (candleData[j].high >= pivot.price * 0.99) {
-          endCandle = candleData[j];
-          endIndex = j;
-          break;
-        }
-      }
-
-      // Skip if no candle has yet reached the pivot high (box still open — don't draw)
-      if (!endCandle) continue;
-
-      // Box top = pivot high; bottom = lowest low between pivot and end candle
-      const top = pivot.price;
-      let bottom = pivot.price;
-      for (const c of candleData) {
-        if (c.time > pivot.time && c.time < endCandle.time && c.low < bottom) {
-          bottom = c.low;
-        }
-      }
-
-      zones.push({
-        time1: pivot.time,
-        time2: endCandle.time,
-        price1: bottom,
-        price2: top,
-        color: 'rgba(240, 180, 41, 0.55)',
-      });
-
-      // Next box can start from the closing candle itself (it may qualify as the next pivot)
-      nextAllowedIndex = endIndex;
-    }
-
-    // Keep only the last 10 completed boxes
-    return zones.slice(-10);
-  }, [candleData]);
+  }, [backtestTrades, shownCandles]);
 
   // ── Compute initial visible range ────────────────────────
   const visibleRange = useMemo(() => {
@@ -843,6 +826,12 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
       priceLineVisible:       false,
     });
     vol20maSeriesRef.current = vol20maSeries;
+
+    // ── Attach older candles when the view gets near them ───
+    chart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+      // Ranges reported while new candles are going in describe neither view.
+      if (range && range.from < WINDOW_EDGE && !feedingRef.current) setFullContext(chartContextRef.current);
+    });
 
     // ── Resize observer ─────────────────────────────────────
     const ro = new ResizeObserver(entries => {
@@ -982,7 +971,8 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
       if (!line?.draggable || !line.order) return;
 
       e.preventDefault();
-      dragOrderRef.current = line.order;
+      const { stockSymbol: symbol, accountMode: account } = previewDragContextRef.current;
+      dragOrderRef.current = { order: line.order, stockSymbol: symbol, accountMode: account };
       chart.applyOptions({ handleScroll: false });
       containerEl.classList.add('dragging-order-line');
     };
@@ -1015,9 +1005,12 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
         chart.applyOptions({ handleScroll: !activeToolRef.current });
       }
       if (dragOrderRef.current) {
-        const finalOrder = dragOrderRef.current;
-        chart.applyOptions({ handleScroll: true });
-        onOrderPriceDragRef.current?.(finalOrder, finalOrder.limitPrice);
+        const { order, ...grabbedIn } = dragOrderRef.current;
+        const current = previewDragContextRef.current;
+        chart.applyOptions({ handleScroll: !activeToolRef.current });
+        if (grabbedIn.stockSymbol === current.stockSymbol && grabbedIn.accountMode === current.accountMode) {
+          onOrderPriceDragRef.current?.(order, order.limitPrice);
+        }
       }
       dragOrderRef.current = null;
       containerEl.classList.remove('dragging-order-line');
@@ -1066,12 +1059,13 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
       if (dragOrderRef.current) {
         const nextPrice = getPriceFromY(point.y);
         if (nextPrice == null) return;
-        const orderRef = dragOrderRef.current.id ?? dragOrderRef.current.permId ?? dragOrderRef.current.orderId;
+        const dragged = dragOrderRef.current.order;
+        const orderRef = dragged.id ?? dragged.permId ?? dragged.orderId;
         setSymbolOrders(prev => prev.map(order => {
           const candidateRef = order.id ?? order.permId ?? order.orderId;
           return candidateRef === orderRef ? { ...order, limitPrice: nextPrice } : order;
         }));
-        dragOrderRef.current = { ...dragOrderRef.current, limitPrice: nextPrice };
+        dragOrderRef.current = { ...dragOrderRef.current, order: { ...dragged, limitPrice: nextPrice } };
         return;
       }
 
@@ -1119,6 +1113,7 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
       vol20maSeriesRef.current = null;
       ibLinesPrimitiveRef.current = null;
       ibPriceLinesRef.current = [];
+      renderedRef.current = null;
     };
   }, []); // only on mount/unmount
 
@@ -1129,29 +1124,37 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
 
   // ── Feed data into series whenever stockData changes ─────
   useEffect(() => {
-    if (!candleSeriesRef.current || candleData.length === 0) return;
+    const rendered = renderedRef.current;
+    if (!candleSeriesRef.current || (shownCandles.length === 0 && !rendered)) return;
 
-    const timeScale = chartRef.current?.timeScale();
-    const dataContext = `${stockSymbol}-${currentInterval}`;
-    const preserveViewport = dataContextRef.current === dataContext;
-    const previousRange = preserveViewport ? timeScale?.getVisibleRange?.() : null;
+    const timeScale = chartRef.current.timeScale();
+    // Bars are addressed by index, so a candle that is visible both before and
+    // after says how far the view has to move to keep the same dates (and zoom,
+    // and margins) in sight.
+    const viewport = rendered?.context === chartContext ? timeScale.getVisibleLogicalRange() : null;
+    const shift = viewport ? viewShift(rendered.candles, shownCandles, viewport) : null;
 
-    candleSeriesRef.current.setData(candleData);
-    volumeSeriesRef.current?.setData(volumeData);
-
+    feedingRef.current = true;
+    candleSeriesRef.current.setData(shownCandles);
+    volumeSeriesRef.current?.setData(slicePoints(volumeData, windowStart));
     for (const { key } of MA_CONFIG) {
-      maSeriesRefs.current[key]?.setData(maData[key] ?? []);
+      maSeriesRefs.current[key]?.setData(slicePoints(maData[key] ?? [], windowStart));
     }
+    vol20maSeriesRef.current?.setData(slicePoints(vol20maData, windowStart));
 
-    vol20maSeriesRef.current?.setData(vol20maData ?? []);
-
-    if (previousRange) {
-      timeScale?.setVisibleRange(previousRange);
-    } else if (visibleRange) {
-      timeScale?.setVisibleRange(visibleRange);
+    if (shownCandles.length === 0) {
+      feedingRef.current = false;
+      renderedRef.current = null;
+      return;
     }
-    dataContextRef.current = dataContext;
-  }, [candleData, volumeData, maData, vol20maData, visibleRange, stockSymbol, currentInterval]);
+    if (shift !== null) {
+      timeScale.setVisibleLogicalRange({ from: viewport.from + shift, to: viewport.to + shift });
+    } else {
+      timeScale.setVisibleRange(visibleRange);
+    }
+    feedingRef.current = false;
+    renderedRef.current = { context: chartContext, candles: shownCandles };
+  }, [shownCandles, windowStart, volumeData, maData, vol20maData, visibleRange, chartContext]);
 
   // ── Draw / update IB horizontal lines on candlestick series ──
   useEffect(() => {
@@ -1185,7 +1188,7 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
       });
     }
 
-    if (orderPreview?.symbol === stockSymbol) {
+    if (orderPreview && orderPreview.symbol === stockSymbol) {
       const levels = [
         ['price', orderPreview.price, orderPreview.action === 'SELL' ? 'draftSell' : 'draftBuy', '#4488ff'],
         ['stopLossPrice', orderPreview.stopLossPrice, 'draftStopLoss', '#ef5350'],
@@ -1264,10 +1267,6 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
     document.addEventListener('mousedown', handleClick);
     return () => document.removeEventListener('mousedown', handleClick);
   }, [indicatorsOpen]);
-
-  if (!stockData || stockData.length === 0) {
-    return <div>{t('noStockData')}</div>;
-  }
 
   return (
     <div id="stock-chart-root">
@@ -1532,6 +1531,9 @@ function StockChart({ stockData, stockSymbol, currentInterval, onIntervalChange,
           id="lw-chart-container"
           className={activeTool ? 'drawing-active' : ''}
         />
+        {loading && (
+          <div className="chart-loading-overlay" role="status">{t('loadingMarketData')}</div>
+        )}
       </div>
 
     </div>

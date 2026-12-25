@@ -4,6 +4,7 @@ const path = require('path');
 const AI_ENV_FILE = process.env.ENV_FILE || path.join(__dirname, '.env');
 require('dotenv').config({ path: AI_ENV_FILE });
 const express = require('express');
+const compression = require('compression');
 const cors = require('cors');
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -22,10 +23,37 @@ const DESKTOP_MODE = process.env.DESKTOP_MODE === '1';
 const BIND_HOST = DESKTOP_MODE ? '127.0.0.1' : process.env.BIND_HOST;
 const ENV_FILE = process.env.ENV_FILE;
 
-// Simple in-memory cache
-const cache = new Map();
+// In-memory cache for small upstream responses (prices, fundamentals,
+// predictions, symbol search), evicting the least recently used entry. OHLCV
+// history is never kept here: the analysis service's SQLite store owns it.
+const CACHE_MAX_ENTRIES = 500;
+class ResponseCache extends Map {
+  get(key) {
+    const entry = super.get(key);
+    if (entry !== undefined) this.set(key, entry);
+    return entry;
+  }
+
+  set(key, entry) {
+    this.delete(key);
+    super.set(key, entry);
+    if (this.size > CACHE_MAX_ENTRIES) this.delete(this.keys().next().value);
+    return this;
+  }
+}
+const cache = new ResponseCache();
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
-const HISTORICAL_CACHE_TTL = 24 * 60 * 60 * 1000;
+
+// Callers asking for the same key while a request is in flight share its outcome.
+const inFlight = new Map();
+function singleFlight(key, run) {
+  let flight = inFlight.get(key);
+  if (!flight) {
+    flight = run().finally(() => inFlight.delete(key));
+    inFlight.set(key, flight);
+  }
+  return flight;
+}
 const ALLOWED_ORDER_ACTIONS = new Set(['BUY', 'SELL']);
 const ALLOWED_TIME_IN_FORCE = new Set(['DAY', 'GTC', 'IOC', 'FOK']);
 const TERMINAL_ORDER_STATUSES = new Set(['Filled', 'Cancelled', 'ApiCancelled', 'Rejected']);
@@ -1050,6 +1078,7 @@ ib.on('openOrderEnd', () => {
 });
 
 if (!DESKTOP_MODE) app.use(cors());
+app.use(compression());
 app.use(express.json({ limit: '1mb' }));
 
 app.get('/api/settings', (_req, res) => {
@@ -1125,6 +1154,17 @@ app.put('/api/settings/ai-connection', (req, res) => {
   res.json(aiConnectionResponse());
 });
 
+function errorDetail(text) {
+  try {
+    return JSON.parse(text).detail || 'Python service error';
+  } catch {
+    return 'Python service error';
+  }
+}
+
+// Which stored history Screener rows came from; chart responses say so in the body.
+const HISTORY_HEADERS = ['X-History-Revision', 'X-History-Synced-At'];
+
 app.get('/api/stock/:symbol', async (req, res) => {
 
   try {
@@ -1172,55 +1212,43 @@ app.get('/api/stock/:symbol', async (req, res) => {
 
     const sanitizedAutoPredict = auto_predict === 'true' ? 'true' : 'false';
 
-    const cacheKey = [
-      sanitizedSymbol,
+    const chartOnly = chart_only === 'true';
+    const body = JSON.stringify({
+      symbol: sanitizedSymbol,
       date_range,
       interval,
-      sanitizedAutoPredict,
-      start_date || '',
-      end_date || '',
-      chart_only === 'true' ? 'chart' : 'full',
-    ].join('-');
-    const cachedData = cache.get(cacheKey);
-    const isHistoricalWindow = Boolean(end_date)
-      && Date.parse(`${end_date}T00:00:00Z`) < Date.now() - (2 * 24 * 60 * 60 * 1000);
-    const cacheTtl = isHistoricalWindow ? HISTORICAL_CACHE_TTL : CACHE_TTL;
-
-    if (cachedData && (Date.now() - cachedData.timestamp < cacheTtl)) {
-      console.log('Returning cached data for:', cacheKey);
-      return res.json(cachedData.data);
-    }
-    
-    const pyRes = await fetch(`${PYTHON_SERVICE_URL}/stock_history`, {
-      signal: AbortSignal.timeout(120000),
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        symbol: sanitizedSymbol,
-        date_range,
-        interval,
-        auto_predict: sanitizedAutoPredict === 'true',
-        start_date: start_date || null,
-        end_date: end_date || null,
-        include_market_cap: chart_only !== 'true',
-      }),
+      auto_predict: sanitizedAutoPredict === 'true',
+      start_date: start_date || null,
+      end_date: end_date || null,
+      include_market_cap: !chartOnly,
+      chart_only: chartOnly,
+    });
+    const history = await singleFlight(`history-${body}`, async () => {
+      const startedAt = performance.now();
+      const pyRes = await fetch(`${PYTHON_SERVICE_URL}/stock_history`, {
+        signal: AbortSignal.timeout(120000),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+      // Candles pass through as text; parsing them here would only add latency.
+      const text = await pyRes.text();
+      return {
+        ok: pyRes.ok,
+        text,
+        source: HISTORY_HEADERS.map((name) => [name, pyRes.headers.get(name)]).filter(([, value]) => value),
+        timing: [pyRes.headers.get('server-timing'), `analysis;dur=${(performance.now() - startedAt).toFixed(1)}`]
+          .filter(Boolean).join(', '),
+      };
     });
 
-    if (!pyRes.ok) {
-      const errBody = await pyRes.json().catch(() => ({}));
-      console.error('[python-service] Error response:', pyRes.status, errBody);
-      return res.status(502).json({ error: errBody.detail || 'Python service error' });
+    if (!history.ok) {
+      console.error('[python-service] Error response:', history.text);
+      return res.status(502).json({ error: errorDetail(history.text) });
     }
-
-    const result = await pyRes.json();
-    console.log('[python-service] Response received, items:', Array.isArray(result) ? result.length : 'N/A');
-
-    // Empty history can be a transient provider miss; let the next request retry it.
-    if (!Array.isArray(result) || result.length > 0) {
-      cache.set(cacheKey, { timestamp: Date.now(), data: result });
-    }
-
-    res.json(result);
+    res.set('Server-Timing', history.timing);
+    for (const [name, value] of history.source) res.set(name, value);
+    res.type('json').send(history.text);
 
   } catch (error) {
     console.error('[python-service] Fetch failed:', error.message);
@@ -1368,22 +1396,26 @@ app.get('/api/prediction/:symbol', async (req, res) => {
       return res.json(cachedData.data);
     }
 
-    const pyRes = await fetch(`${PYTHON_SERVICE_URL}/prediction`, {
-      signal: AbortSignal.timeout(120000),
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol }),
+    const prediction = await singleFlight(cacheKey, async () => {
+      const pyRes = await fetch(`${PYTHON_SERVICE_URL}/prediction`, {
+        signal: AbortSignal.timeout(120000),
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol }),
+      });
+      if (!pyRes.ok) {
+        const errBody = await pyRes.json().catch(() => ({}));
+        return { error: errBody.detail || 'Python service error' };
+      }
+      const result = await pyRes.json();
+      if (result.status === 'success') {
+        cache.set(cacheKey, { timestamp: Date.now(), data: result });
+      }
+      return { result, timing: pyRes.headers?.get('server-timing') };
     });
-    if (!pyRes.ok) {
-      const errBody = await pyRes.json().catch(() => ({}));
-      return res.status(502).json({ error: errBody.detail || 'Python service error' });
-    }
-
-    const result = await pyRes.json();
-    if (result.status === 'success') {
-      cache.set(cacheKey, { timestamp: Date.now(), data: result });
-    }
-    res.json(result);
+    if (prediction.error) return res.status(502).json({ error: prediction.error });
+    if (prediction.timing) res.set('Server-Timing', prediction.timing);
+    res.json(prediction.result);
   } catch (error) {
     console.error('[python-service] Prediction failed:', error.message);
     res.status(502).json({ error: 'Could not reach Python analysis service' });
@@ -1651,9 +1683,6 @@ app.post('/api/model/retrain/:symbol', async (req, res) => {
     const result = await pyRes.json();
     if (!pyRes.ok) return res.status(502).json({ error: result.detail || 'Python service error' });
     cache.delete(`prediction-${symbol}`);
-    for (const key of cache.keys()) {
-      if (key.startsWith(`${symbol}-`) && key.includes('-true')) cache.delete(key);
-    }
     res.json(result);
   } catch (error) {
     console.error('[python-service] Model retrain failed:', error.message);
@@ -2188,6 +2217,9 @@ function startPythonService() {
 
   pythonProcess.stderr.on('data', (data) => {
     process.stderr.write(`[python-service] ${data}`);
+    // The first request to a new server costs both sides some 40 ms of setup;
+    // spend them now rather than on the first chart.
+    if (String(data).includes('Uvicorn running')) fetch(`${PYTHON_SERVICE_URL}/health`).catch(() => {});
   });
 
   pythonProcess.on('exit', (code, signal) => {

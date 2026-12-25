@@ -46,6 +46,7 @@ describe('desktop-paths (packaged mode)', () => {
     assert.equal(baseEnv.PYTHON_SERVICE_URL, 'http://remote.example:9000');
     assert.equal(env.ENV_FILE, path.join(userDataDir, '.env'));
     assert.equal(env.MODEL_CACHE_DIR, path.join(userDataDir, 'model_cache'));
+    assert.equal(env.OHLCV_CACHE_DIR, path.join(userDataDir, 'ohlcv_cache'));
     assert.equal(env.PATH, 'C:\\bin');
   });
 });
@@ -70,7 +71,7 @@ describe('desktop-paths (dev mode)', () => {
   it('keeps dev backend on defaults (web workflow untouched)', () => {
     const env = buildBackendEnv(paths, {}, userDataDir);
     assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
-    for (const key of ['DESKTOP_MODE', 'BIND_HOST', 'PYTHON_SERVICE_EXE', 'ENV_FILE', 'MODEL_CACHE_DIR']) {
+    for (const key of ['DESKTOP_MODE', 'BIND_HOST', 'PYTHON_SERVICE_EXE', 'ENV_FILE', 'MODEL_CACHE_DIR', 'OHLCV_CACHE_DIR']) {
       assert.equal(key in env, false, `dev env must not set ${key}`);
     }
   });

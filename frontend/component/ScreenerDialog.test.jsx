@@ -38,6 +38,18 @@ it('keeps conditions collapsed and shows matched history as selectable charts', 
   expect(document.activeElement).toBe(second);
 });
 
+it('hands over where scanned rows came from, so a chart can adopt them', async () => {
+  const rows = [{ Date: '2026-09-01', Open: 99, High: 101, Low: 98, Close: 100, Volume: 1 }];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify(rows), {
+    headers: { 'X-History-Revision': 'r7', 'X-History-Synced-At': '1786546800.5' },
+  }));
+  const scanned = vi.fn();
+  render(<I18nProvider><ScreenerDialog isOpen onClose={() => {}} onStockSelect={() => {}} onStockDataScanned={scanned} /></I18nProvider>);
+  fireEvent.change(screen.getByLabelText(/Symbols/), { target: { value: 'AAPL' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Run Screener' }));
+  await vi.waitFor(() => expect(scanned).toHaveBeenCalled());
+  expect(scanned).toHaveBeenCalledWith('AAPL', rows, expect.objectContaining({ revision: 'r7', syncedAt: 1786546800500 }));
+});
 
 it('allows condition changes and handles insufficient candle history', async () => {
   vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, json: async () => [{

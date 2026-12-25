@@ -8,8 +8,12 @@ import pickle
 import math
 import hashlib
 import tempfile
+import threading
+import time
 from datetime import datetime, timedelta
 from typing import Optional
+
+from ohlcv_store import WARMUP_BARS, NoDataError, OhlcvStore, fetch_bars
 
 # ── Model cache ──────────────────────────────────────────────────────────────
 MODEL_CACHE_TTL_HOURS = 4
@@ -83,6 +87,141 @@ def _set_cached_model(symbol, model_data):
     _save_model_to_disk(symbol, entry)
 
 
+# ── Shared daily history ─────────────────────────────────────────────────────
+
+_ohlcv_store = None
+_ohlcv_store_lock = threading.Lock()
+
+
+def _ohlcv_cache_path():
+    # The packaged desktop app redirects this to Electron's userData dir.
+    directory = os.environ.get('OHLCV_CACHE_DIR') or os.path.join(os.path.dirname(__file__), 'cache')
+    return os.path.join(directory, 'ohlcv.sqlite3')
+
+
+def get_ohlcv_store():
+    global _ohlcv_store
+    with _ohlcv_store_lock:
+        if _ohlcv_store is None:
+            _ohlcv_store = OhlcvStore(_ohlcv_cache_path())
+        return _ohlcv_store
+
+
+def _window(start_date, end_date):
+    """Parse an optional [start, end) request window; raises ValueError."""
+    if not (start_date or end_date):
+        return None, None
+    if not (start_date and end_date):
+        raise ValueError('Both start_date and end_date are required')
+    start, end = pd.Timestamp(start_date), pd.Timestamp(end_date)
+    if start >= end:
+        raise ValueError('start_date must be before end_date')
+    return start, end
+
+
+def _range_start(date_range):
+    """First date of a date_range, or None for max. Unknown ranges mean 2y."""
+    if date_range == 'max':
+        return None
+    years = {'1y': 1, '5y': 5}.get(date_range, 2)
+    return get_ohlcv_store().first_paint_start() + pd.DateOffset(years=2 - years)
+
+
+def _trim(bars, start, end):
+    first = int(bars.index.searchsorted(start)) if start is not None else 0
+    last = int(bars.index.searchsorted(end)) if end is not None else len(bars)
+    return first, last
+
+
+MARKET_CAP_TTL_SECONDS = 24 * 60 * 60
+_market_caps = {}  # symbol -> (fetched_at, value); 24h like the fundamentals cache
+
+
+def _get_market_cap(symbol):
+    """ticker.info costs a provider round-trip, so repeated screens must not repeat it."""
+    cached = _market_caps.get(symbol)
+    if cached and time.time() - cached[0] < MARKET_CAP_TTL_SECONDS:
+        return cached[1]
+    try:
+        value = (yf.Ticker(symbol).info or {}).get('marketCap')
+    except Exception:
+        return None
+    if len(_market_caps) >= 1000:
+        _market_caps.pop(next(iter(_market_caps)))
+    _market_caps[symbol] = (time.time(), value)
+    return value
+
+
+def get_chart_history(symbol, date_range='max', interval='1d', start_date=None, end_date=None, timings=None):
+    """Compact columnar candles for the chart; indicators are computed client-side.
+
+    `complete` means no candles exist before the first one returned. `warmup`
+    counts leading candles that only seed moving averages for First paint data.
+    """
+    start, end = _window(start_date, end_date)
+    windowed = start is not None
+    if not windowed:
+        start = _range_start(date_range)
+
+    if interval == '1d':
+        history = get_ohlcv_store().load(symbol, start)
+        if timings is not None:
+            timings.update(history.timings)
+        bars, complete, revision = history.bars, history.complete, history.revision
+        stale, synced_at = history.stale, history.synced_at
+    else:
+        window = {'start': start.strftime('%Y-%m-%d')} if start is not None else {'period': 'max'}
+        if end is not None:
+            window['end'] = end.strftime('%Y-%m-%d')
+        bars, complete, revision = fetch_bars(symbol, interval, **window).bars, start is None, ''
+        stale, synced_at = False, time.time()
+        if bars.empty and not windowed:
+            raise NoDataError(f'No data found for symbol: {symbol}')
+
+    started = time.perf_counter()
+    first, last = _trim(bars, start, end)
+    warmup = min(first, WARMUP_BARS) if interval == '1d' and not windowed else 0
+    bars = bars.iloc[first - warmup:last]
+    complete = complete and first == warmup
+    if complete:
+        warmup = 0  # nothing older will follow, so these candles are the start of the chart
+    # Six decimals keep heavily split-adjusted prices exact enough to chart.
+    prices = {key: bars[column].round(6).tolist() for key, column in
+              (('o', 'Open'), ('h', 'High'), ('l', 'Low'), ('c', 'Close'))}
+    payload = {
+        'symbol': symbol,
+        'revision': revision,
+        'synced_at': synced_at,
+        'complete': complete,
+        'stale': stale,
+        'warmup': warmup,
+        't': np.datetime_as_string(bars.index.to_numpy(), unit='D').tolist(),
+        **prices,
+        'v': bars['Volume'].astype('int64').tolist(),
+    }
+    if timings is not None:
+        timings['serialize'] = (time.perf_counter() - started) * 1000
+    return payload
+
+
+def _json_values(series, decimals=None, integer=False):
+    values = series.to_numpy(dtype=float)
+    if decimals is not None:
+        values = np.round(values, decimals)
+    convert = int if integer else float
+    return [None if value != value else convert(value) for value in values.tolist()]
+
+
+def _to_records(hist, constants, raw, rounded, integers):
+    """Serialise columns to row dicts without walking the DataFrame row by row."""
+    columns = {'Date': np.datetime_as_string(hist.index.to_numpy(), unit='D').tolist()}
+    columns.update((name, _json_values(hist[name])) for name in raw)
+    columns.update((name, _json_values(hist[name], decimals)) for name, decimals in rounded.items())
+    columns.update((name, _json_values(hist[name], integer=True)) for name in integers)
+    names = tuple(columns)
+    return [{**dict(zip(names, values)), **constants} for values in zip(*columns.values())]
+
+
 def get_stock_price_history(
     symbol,
     date_range='max',
@@ -91,49 +230,41 @@ def get_stock_price_history(
     start_date=None,
     end_date=None,
     include_market_cap=True,
+    timings=None,
+    source=None,
 ):
+    """Rows with indicators, or {'error': …}. `source`, when given, receives the
+    `revision` and `synced_at` of the Full history behind the rows."""
     try:
-        # Use yfinance to get stock data
-        ticker = yf.Ticker(symbol)
+        try:
+            target_start, target_end = _window(start_date, end_date)
+        except ValueError as error:
+            return {"error": str(error)}
+        windowed = target_start is not None
 
-        # Map date range to yfinance periods or calculate dates
-        target_start = None
-        if start_date or end_date:
-            if not start_date or not end_date:
-                return {"error": "Both start_date and end_date are required"}
-            target_start = datetime.strptime(start_date, '%Y-%m-%d')
-            target_end = datetime.strptime(end_date, '%Y-%m-%d')
-            if target_start >= target_end:
-                return {"error": "start_date must be before end_date"}
+        if interval == '1d':
+            if not windowed:
+                target_start = _range_start(date_range)
             # Warm up rolling indicators before trimming to the requested window.
-            fetch_start = target_start - timedelta(days=400 if interval == '1d' else 0)
-            hist = ticker.history(
-                start=fetch_start.strftime('%Y-%m-%d'),
-                end=target_end.strftime('%Y-%m-%d'),
-                interval=interval,
-            )
-        elif date_range == 'max':
-            hist = ticker.history(period="max", interval=interval)
-        elif date_range in ['1y', '2y', '5y']:
-            hist = ticker.history(period=date_range, interval=interval)
+            since = target_start - timedelta(days=400) if windowed else target_start
+            history = get_ohlcv_store().load(symbol, since)
+            if timings is not None:
+                timings.update(history.timings)
+            if history.stale:
+                return {"error": f"Could not refresh market data for {symbol}"}
+            hist = history.bars
+            if source is not None and history.complete and not windowed:
+                source.update(revision=history.revision, synced_at=history.synced_at)
         else:
-            # Default to 2 years if invalid range provided
-            hist = ticker.history(period="2y", interval=interval)
-        
-        # yfinance often emits a NaN last bar; Starlette JSON rejects NaN.
-        if not hist.empty:
-            hist = hist.dropna(subset=['Open', 'High', 'Low', 'Close'])
+            window = {'start': start_date, 'end': end_date} if windowed else {
+                'period': date_range if date_range in ('max', '1y', '2y', '5y') else '2y'}
+            hist = fetch_bars(symbol, interval, **window).bars
         if hist.empty:
-            return [] if target_start else {"error": f"No data found for symbol: {symbol}"}
+            return [] if windowed else {"error": f"No data found for symbol: {symbol}"}
+        # Cut the end before computing anything: labels look 22 bars ahead.
+        hist = hist.iloc[:_trim(hist, None, target_end)[1]].copy()
 
-        market_cap = None
-        if include_market_cap:
-            try:
-                info = ticker.info
-                market_cap = info.get('marketCap') if info else None
-            except Exception:
-                pass
-        
+        started = time.perf_counter()
         hist['200MA'] = hist['Close'].rolling(window=200, min_periods=200).mean()
         hist['150MA'] = hist['Close'].rolling(window=150, min_periods=150).mean()
         hist['50MA'] = hist['Close'].rolling(window=50, min_periods=50).mean()
@@ -241,83 +372,45 @@ def get_stock_price_history(
             # Create buy/sell label: 1 = buy (price up by more than 5%), 0 = sell (price up by 5% or less)
             hist['Label'] = (hist['Future_Return'] > 0.05).astype(int).where(hist['Future_Close'].notna())
 
-        if target_start:
-            hist = hist[hist.index.date >= target_start.date()]
-            if hist.empty:
-                return []
+        hist = hist.iloc[_trim(hist, target_start, None)[0]:]
+        if hist.empty:
+            return []
 
-        # Convert to list of dictionaries
-        stock_data = []
-        for date_index, row in hist.iterrows():
-            # Format date based on interval
-            if interval in ['1d', '5d', '1wk', '1mo', '3mo']:
-                # Daily and longer intervals: date only (YYYY-MM-DD)
-                date_str = str(date_index)[:10]
-            else:
-                # Intraday intervals: include time (YYYY-MM-DD HH:MM:SS)
-                date_str = str(date_index)[:19]
-            
-            data_point = {
-                "Date": date_str,
-                "Open": float(row['Open']),
-                "High": float(row['High']),
-                "Low": float(row['Low']),
-                "Close": float(row['Close']),
-                "Volume": int(row['Volume']),
-                "Volume_10MA": round(float(row['Volume_10MA']), 0) if pd.notna(row['Volume_10MA']) else None,
-                "Volume_20MA": round(float(row['Volume_20MA']), 0) if pd.notna(row['Volume_20MA']) else None,
-                "Volume_30MA": round(float(row['Volume_30MA']), 0) if pd.notna(row['Volume_30MA']) else None,
-                "Volume_60MA": round(float(row['Volume_60MA']), 0) if pd.notna(row['Volume_60MA']) else None,
-                "Volume_90MA": round(float(row['Volume_90MA']), 0) if pd.notna(row['Volume_90MA']) else None,
-                "Dollar_Volume": round(float(row['Dollar_Volume']), 2) if pd.notna(row['Dollar_Volume']) else None,
-                "200MA": round(float(row['200MA']), 2) if pd.notna(row['200MA']) else None,
-                "150MA": round(float(row['150MA']), 2) if pd.notna(row['150MA']) else None,
-                "50MA": round(float(row['50MA']), 2) if pd.notna(row['50MA']) else None,
-                "20MA": round(float(row['20MA']), 2) if pd.notna(row['20MA']) else None,
-                "10MA": round(float(row['10MA']), 2) if pd.notna(row['10MA']) else None,
-            }
-            if include_market_cap:
-                data_point["MarketCap"] = market_cap
-            if interval == '1d':
-                data_point["52week_low"] = round(float(row['52week_low']), 2) if pd.notna(row['52week_low']) else None
-                data_point["52week_high"] = round(float(row['52week_high']), 2) if pd.notna(row['52week_high']) else None
-            if auto_predict and interval == '1d':
-                data_point["MA50_above_MA150"] = int(row['MA50_above_MA150']) if pd.notna(row['MA50_above_MA150']) else None
-                data_point["MA150_above_MA200"] = int(row['MA150_above_MA200']) if pd.notna(row['MA150_above_MA200']) else None
-                data_point["Price_above_MA50"] = int(row['Price_above_MA50']) if pd.notna(row['Price_above_MA50']) else None
-                data_point["Volume_20MA_uptrend"] = int(row['Volume_20MA_uptrend']) if pd.notna(row['Volume_20MA_uptrend']) else None
-                data_point["MA200_uptrend_past_month"] = int(row['MA200_uptrend_past_month']) if pd.notna(row['MA200_uptrend_past_month']) else None
-                data_point["MA200_above_month_ago"] = int(row['MA200_above_month_ago']) if pd.notna(row['MA200_above_month_ago']) else None
-                data_point["MA200_uptrend_past_6months"] = int(row['MA200_uptrend_past_6months']) if pd.notna(row['MA200_uptrend_past_6months']) else None
-                data_point["MA200_uptrend_past_year"] = int(row['MA200_uptrend_past_year']) if pd.notna(row['MA200_uptrend_past_year']) else None
-                data_point["Price_above_52week_low_30pct"] = int(row['Price_above_52week_low_30pct']) if pd.notna(row['Price_above_52week_low_30pct']) else None
-                data_point["Price_within_25pct_of_52week_high"] = int(row['Price_within_25pct_of_52week_high']) if pd.notna(row['Price_within_25pct_of_52week_high']) else None
-                data_point["Week_Price_Range"] = round(float(row['Week_Price_Range']), 2) if pd.notna(row['Week_Price_Range']) else None
-                data_point["Month_Price_Range"] = round(float(row['Month_Price_Range']), 2) if pd.notna(row['Month_Price_Range']) else None
-                data_point["Price_Change_1D"] = round(float(row['Price_Change_1D']), 2) if pd.notna(row['Price_Change_1D']) else None
-                data_point["Price_Change_1W"] = round(float(row['Price_Change_1W']), 2) if pd.notna(row['Price_Change_1W']) else None
-                data_point["Price_Change_1M"] = round(float(row['Price_Change_1M']), 2) if pd.notna(row['Price_Change_1M']) else None
-                data_point["Price_Change_3M"] = round(float(row['Price_Change_3M']), 2) if pd.notna(row['Price_Change_3M']) else None
-                data_point["Price_more_rise_than_fall_month"] = int(row['Price_more_rise_than_fall_month']) if pd.notna(row['Price_more_rise_than_fall_month']) else None
-                data_point["Label"] = int(row['Label']) if pd.notna(row['Label']) else None
-            
-            stock_data.append(data_point)
+        rounded = {
+            **{f'Volume_{days}MA': 0 for days in (10, 20, 30, 60, 90)},
+            'Dollar_Volume': 2, '200MA': 2, '150MA': 2, '50MA': 2, '20MA': 2, '10MA': 2,
+        }
+        integers = ['Volume']
+        if interval == '1d':
+            rounded.update({'52week_low': 2, '52week_high': 2})
+        if auto_predict and interval == '1d':
+            rounded.update({name: 2 for name in (
+                'Week_Price_Range', 'Month_Price_Range',
+                'Price_Change_1D', 'Price_Change_1W', 'Price_Change_1M', 'Price_Change_3M')})
+            integers += [
+                'MA50_above_MA150', 'MA150_above_MA200', 'Price_above_MA50', 'Volume_20MA_uptrend',
+                'MA200_uptrend_past_month', 'MA200_above_month_ago', 'MA200_uptrend_past_6months',
+                'MA200_uptrend_past_year', 'Price_above_52week_low_30pct', 'Price_within_25pct_of_52week_high',
+                'Price_more_rise_than_fall_month', 'Label',
+            ]
+        constants = {'MarketCap': _get_market_cap(symbol)} if include_market_cap else {}
+        stock_data = _to_records(hist, constants, ('Open', 'High', 'Low', 'Close'), rounded, integers)
+        if timings is not None:
+            timings['serialize'] = (time.perf_counter() - started) * 1000
 
-
-        # Sort by date ascending (oldest first)
-        stock_data.sort(key=lambda x: x['Date'])
-        
         # Auto-training and prediction feature
         if auto_predict and interval == '1d':
             try:
-                cached = _get_cached_model(symbol)
+                # The model cache serves today's prediction; a historical window must
+                # neither use a model trained on later prices nor leave one behind.
+                cached = None if windowed else _get_cached_model(symbol)
                 if cached:
                     print(f"Using cached model for {symbol}", file=sys.stderr)
                     train_result = cached
                 else:
                     print(f"Training new model with {symbol}...", file=sys.stderr)
                     train_result = train_random_forest_model(stock_data)
-                    if 'error' not in train_result:
+                    if 'error' not in train_result and not windowed:
                         _set_cached_model(symbol, train_result)
                 if 'error' in train_result:
                     print(f"Training failed: {train_result['error']}", file=sys.stderr)
@@ -363,18 +456,21 @@ def get_stock_price_history(
                 print(f"Auto-prediction error: {str(e)}", file=sys.stderr)
         
         return stock_data
-        
+
+    except NoDataError as e:
+        return {"error": str(e)}
     except Exception as e:
         return {"error": f"Error fetching data: {str(e)}"}
 
 
-def get_stock_prediction(symbol):
+def get_stock_prediction(symbol, timings=None):
     result = get_stock_price_history(
         symbol,
         date_range='max',
         interval='1d',
         auto_predict=True,
         include_market_cap=False,
+        timings=timings,
     )
     if isinstance(result, dict):
         return result
@@ -781,7 +877,7 @@ def run_backtest(symbol, strategy_config, capital=10000, date_range='2y', interv
         if eval_frequency == 'monthly' and dca_unit == 'week':
             dca_unit = 'month'
 
-        raw = get_stock_price_history(symbol, date_range, interval, auto_predict=False)
+        raw = get_stock_price_history(symbol, date_range, interval, auto_predict=False, include_market_cap=False)
         if isinstance(raw, dict) and 'error' in raw:
             return {'error': raw['error']}
 
@@ -1029,12 +1125,27 @@ def predict_stock_recommendation(stock_data, model_data):
         return {"error": f"Prediction failed: {str(e)}"}
 
 
+def warm_up():
+    """Spend one-time costs before the first chart needs them.
+
+    The first provider request of a process takes about a second longer than any
+    later one: yfinance obtains a Yahoo session, then pandas loads its parsers.
+    Going through the store shares the download with a chart opened meanwhile.
+    """
+    try:
+        store = get_ohlcv_store()
+        if not store.load('SPY', store.first_paint_start()).timings['requests']:
+            fetch_bars('SPY', period='1d')
+    except Exception as error:
+        print(f'Provider warm-up failed: {error}', file=sys.stderr)
+
+
 # ── FastAPI service ──────────────────────────────────────────────────────────
 # Run with: python stock_data.py serve
 # Exposes two endpoints used by the Express backend instead of execFile spawning.
 
 def _make_fastapi_app():
-    from fastapi import FastAPI, HTTPException
+    from fastapi import FastAPI, HTTPException, Response
     from pydantic import BaseModel
 
     service = FastAPI(title="Stock Analysis Service")
@@ -1047,6 +1158,7 @@ def _make_fastapi_app():
         start_date: Optional[str] = None
         end_date: Optional[str] = None
         include_market_cap: bool = True
+        chart_only: bool = False
 
     class PriceRequest(BaseModel):
         symbol: str
@@ -1062,27 +1174,55 @@ def _make_fastapi_app():
     def health():
         return {"status": "ok"}
 
+    def respond(route, symbol, result, timings, headers=None):
+        # Encoding here skips FastAPI's per-value walk over every row.
+        started = time.perf_counter()
+        body = json.dumps(result, separators=(',', ':'), allow_nan=False)
+        timings['serialize'] = timings.get('serialize', 0.0) + (time.perf_counter() - started) * 1000
+        requests = timings.pop('requests', 0)
+        print(f'[timing] {route} symbol={symbol} bytes={len(body)} requests={requests} '
+              + ' '.join(f'{phase}={ms:.1f}ms' for phase, ms in timings.items()), file=sys.stderr)
+        return Response(body, media_type='application/json', headers={
+            'Server-Timing': ', '.join(
+                [f'provider;desc="{requests}"', *(f'{phase};dur={ms:.1f}' for phase, ms in timings.items())]),
+            **(headers or {}),
+        })
+
     @service.post("/stock_history")
     def stock_history(req: HistoryRequest):
-        result = get_stock_price_history(
-            req.symbol,
-            req.date_range,
-            req.interval,
-            req.auto_predict,
-            req.start_date,
-            req.end_date,
-            req.include_market_cap,
-        )
-        if isinstance(result, dict) and "error" in result:
-            raise HTTPException(status_code=500, detail=result["error"])
-        return result
+        timings, source = {}, {}
+        if req.chart_only:
+            try:
+                result = get_chart_history(
+                    req.symbol, req.date_range, req.interval, req.start_date, req.end_date, timings)
+            except Exception as error:
+                raise HTTPException(status_code=500, detail=str(error))
+        else:
+            result = get_stock_price_history(
+                req.symbol,
+                req.date_range,
+                req.interval,
+                req.auto_predict,
+                req.start_date,
+                req.end_date,
+                req.include_market_cap,
+                timings,
+                source,
+            )
+            if isinstance(result, dict) and "error" in result:
+                raise HTTPException(status_code=500, detail=result["error"])
+        # Rows have no envelope, so what a chart needs to adopt them travels in headers.
+        return respond('stock_history', req.symbol, result, timings, headers={
+            'X-History-Revision': source['revision'], 'X-History-Synced-At': str(source['synced_at']),
+        } if source else None)
 
     @service.post("/prediction")
     def prediction(req: PriceRequest):
-        result = get_stock_prediction(req.symbol)
+        timings = {}
+        result = get_stock_prediction(req.symbol, timings)
         if isinstance(result, dict) and result.get("error") and not result.get("status"):
             raise HTTPException(status_code=500, detail=result["error"])
-        return result
+        return respond('prediction', req.symbol, result, timings)
 
     @service.post("/current_price")
     def current_price(req: PriceRequest):
@@ -1176,6 +1316,8 @@ if __name__ == "__main__":
         host = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
         port = int(sys.argv[3]) if len(sys.argv) > 3 else 8000
         print(f"Starting Stock Analysis FastAPI service on {host}:{port}", file=sys.stderr)
+        get_ohlcv_store()
+        threading.Thread(target=warm_up, daemon=True).start()
         uvicorn.run(app, host=host, port=port)
 
     elif function_name == "get_stock_price_history":

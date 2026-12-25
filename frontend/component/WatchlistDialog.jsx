@@ -1,35 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from '../src/i18n/useTranslation';
+import { loadWatchlist, saveWatchlist } from '../src/watchlist';
 import PanelCloseButton from './PanelCloseButton';
 import './WatchlistDialog.css';
-
-const STORAGE_KEY = 'stockai-watchlist';
-
-function loadWatchlist() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    // Migrate old string format to object format
-    return parsed.map(item => {
-      if (typeof item === 'string') {
-        return { symbol: item, description: '' };
-      }
-      return item;
-    }).filter(item => item && item.symbol);
-  } catch {
-    return [];
-  }
-}
-
-function saveWatchlist(list) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-  } catch {
-    // Keep the watchlist usable when browser storage is unavailable.
-  }
-}
 
 function WatchlistDialog({ isOpen, onClose, onStockSelect }) {
   const [watchlist, setWatchlist] = useState(loadWatchlist);

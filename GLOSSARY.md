@@ -34,6 +34,45 @@ _Avoid_: Pole move, impulse
 A **Continuation pattern** made of a **Flagpole** followed by a short, narrow, near-parallel channel that drifts against or sideways to the pole. A _Bull Flag_ follows an upward pole; a _Bear Flag_ follows a downward one. A narrowing (triangular) pause is a pennant, not a Flag.
 _Avoid_: Pennant
 
+## Chart loading
+
+**Chart load**:
+The point when candlesticks for the selected stock are visible and usable; it never waits for **AI prediction** or **Backfill**.
+
+**First paint data**:
+The recent two-year slice of daily candles rendered first during a **Two-phase chart load**.
+
+**Full history**:
+The complete set of historical candles available for a stock back to its listing date.
+
+**Two-phase chart load**:
+Rendering **First paint data** first for an uncached stock, then fetching all remaining older candles of **Full history** in one background pass.
+_Avoid_: Daily progressive load, backfill batching
+
+**Backfill**:
+Loading the remaining older portion of **Full history** after **Chart load** and prepending it off-screen to the left.
+
+**Partial history**:
+**First paint data** kept visible and usable when **Backfill** fails.
+
+**Incremental sync**:
+Updating a cached stock by fetching only recent candles since the last update (with a short overlap) rather than re-downloading **Full history**.
+
+**Corporate-action invalidation**:
+Discarding and re-fetching a stock's cached **Full history** when a stock split, dividend, or overlap-bar adjusted price drift indicates historical prices have changed.
+
+**Local resampling**:
+Deriving weekly and monthly candles directly from daily candles instead of fetching each timeframe separately.
+
+**Viewport preservation**:
+Keeping the currently visible date range unchanged when **Backfill** or **Incremental sync** updates the chart's candles.
+
+**AI prediction**:
+The model-generated trade recommendation and confidence for a stock, loaded independently after **Chart load**.
+
+**Performance contract**:
+The latency and request-count targets for **Chart load**, interval switching, and **Backfill** that the platform commits to meeting and verifying.
+
 ## AI chat
 
 **AI chat connection**:

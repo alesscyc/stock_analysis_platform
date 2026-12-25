@@ -32,7 +32,7 @@ function resolvePaths({ isPackaged, resourcesPath, execDir }) {
 // Builds the environment for the spawned Express child. ELECTRON_RUN_AS_NODE
 // lets the packaged Electron binary act as a plain Node process, so users do
 // not need Node installed. In desktop mode the app binds loopback, disables the
-// permissive CORS, and routes settings/model cache into Electron's userData.
+// permissive CORS, and routes settings and the model/OHLCV caches into Electron's userData.
 function buildBackendEnv(paths, baseEnv, userDataDir) {
   const env = { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' };
   if (paths.mode === 'packaged') {
@@ -42,6 +42,7 @@ function buildBackendEnv(paths, baseEnv, userDataDir) {
     env.PYTHON_SERVICE_URL = `http://127.0.0.1:${PYTHON_PORT}`;
     env.ENV_FILE = path.join(userDataDir, '.env');
     env.MODEL_CACHE_DIR = path.join(userDataDir, 'model_cache');
+    env.OHLCV_CACHE_DIR = path.join(userDataDir, 'ohlcv_cache');
   }
   return env;
 }

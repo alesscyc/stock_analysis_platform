@@ -421,6 +421,7 @@
   flex-direction: column;
   padding: var(--space-4) var(--space-5);
   overflow: hidden;
+  position: relative;
 }
 
 /* ── Portfolio + orders bottom panel ─────────────────── */
@@ -643,9 +644,10 @@
 }
 
 /* ── Chart wrapper ─────────────────────────────────────── */
+/* Out of flow, at its final size even while hidden, so showing it needs no resize */
 .chart-container {
-  flex: 1;
-  min-height: 0;
+  position: absolute;
+  inset: var(--space-4) var(--space-5);
   display: flex;
   flex-direction: column;
 }
@@ -800,6 +802,7 @@
   .app-body:has(.app-sidebar:not(.app-sidebar-hidden)) > .app-main { display: none; }
   .app-sidebar-resizer { display: none; }
   .app-workspace { padding: 12px; }
+  .chart-container { inset: 12px; }
   .topbar-instrument { gap: 8px 12px; }
   .instrument-stat { padding-left: 10px; }
   .research-start { padding: 20px 8px; }

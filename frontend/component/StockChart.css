@@ -393,6 +393,22 @@
   position: relative;
 }
 
+/* Fades in late so a cached stock never flashes a loading message */
+.chart-loading-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  pointer-events: none;
+  animation: chart-loading-in 0.2s 0.15s both;
+}
+
+@keyframes chart-loading-in {
+  from { opacity: 0; }
+}
+
 /* lightweight-charts mount target — must fill the wrapper */
 #lw-chart-container {
   position: relative;

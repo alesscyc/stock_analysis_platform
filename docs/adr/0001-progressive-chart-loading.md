@@ -1,6 +1,6 @@
 # ADR 0001: Progressive Chart Loading
 
-Status: Accepted
+Status: Superseded by [ADR-0003](./0003-persistent-two-phase-chart-loading.md)
 
 ## Context
 

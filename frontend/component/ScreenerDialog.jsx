@@ -207,6 +207,8 @@ function ScreenerDialog({ isOpen, onClose, onStockSelect, onStockDataScanned }) 
           dateRange: 'max',
           interval: '1d',
           autoPredict: false,
+          revision: response.headers?.get('X-History-Revision') ?? '',
+          syncedAt: Math.floor(Number(response.headers?.get('X-History-Synced-At')) * 1000) || 0,
         });
 
         const check = checkConditions(data);

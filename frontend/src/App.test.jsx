@@ -15,7 +15,7 @@ vi.mock('../component/ScreenerDialog', () => ({
       <button onClick={() => {
         onStockDataScanned('MSFT', [
           { Date: '2026-08-11', Open: 20, High: 22, Low: 19, Close: 21, Volume: 200 },
-        ], { dateRange: 'max', interval: '1d' })
+        ], { dateRange: 'max', interval: '1d', revision: 'r1', syncedAt: Date.now() })
       }}>
         Cache scanned stock
       </button>
@@ -27,6 +27,14 @@ vi.mock('../component/ScreenerDialog', () => ({
 }))
 
 const ok = data => ({ ok: true, json: async () => data })
+
+// Chart responses in the analysis service's columnar wire format.
+const candles = (dates, extra = {}) => ({
+  symbol: 'TEST', revision: 'r1', complete: true, stale: false, warmup: 0, t: dates,
+  o: dates.map(() => 10), h: dates.map(() => 12), l: dates.map(() => 9), c: dates.map(() => 11), v: dates.map(() => 100),
+  ...extra,
+})
+const oneCandle = extra => candles(['2026-08-11'], extra)
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -49,36 +57,30 @@ describe('App', () => {
   it('loads a ticker from the research workspace shortcut', async () => {
     vi.stubGlobal('fetch', vi.fn(url => {
       if (url === '/api/ib/status') return Promise.resolve(ok({ connected: false }))
-      if (url.startsWith('/api/stock/')) return Promise.resolve(ok([
-        { Date: '1900-01-01', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 },
-      ]))
+      if (url.startsWith('/api/stock/')) return Promise.resolve(ok(oneCandle()))
       return Promise.resolve(ok({}))
     }))
     render(<App />)
     fireEvent.click(screen.getByRole('button', { name: 'AAPL' }))
-    expect(await screen.findByTestId('stock-chart')).toHaveTextContent('AAPL:1')
+    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('AAPL:1'))
   })
 
   it('shows the selected symbol in the topbar after loading', async () => {
     vi.stubGlobal('fetch', vi.fn(url => {
       if (url === '/api/ib/status') return Promise.resolve(ok({ connected: false }))
-      if (url.startsWith('/api/stock/')) return Promise.resolve(ok([
-        { Date: '1900-01-01', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 },
-      ]))
+      if (url.startsWith('/api/stock/')) return Promise.resolve(ok(oneCandle()))
       return Promise.resolve(ok({}))
     }))
     render(<App />)
     fireEvent.click(screen.getByRole('button', { name: 'AAPL' }))
-    await screen.findByTestId('stock-chart')
+    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('AAPL:1'))
     expect(screen.getByText('AAPL', { selector: '.instrument-symbol' })).toBeInTheDocument()
   })
 
   it('hides the chart workspace while the account panel is maximized', async () => {
     vi.stubGlobal('fetch', vi.fn(url => {
       if (url === '/api/ib/status') return Promise.resolve(ok({ connected: false }))
-      if (url.startsWith('/api/stock/')) return Promise.resolve(ok([
-        { Date: '1900-01-01', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 },
-      ]))
+      if (url.startsWith('/api/stock/')) return Promise.resolve(ok(oneCandle()))
       if (url.startsWith('/api/account/overview')) {
         return Promise.resolve(ok({ connected: false, managedAccounts: [], holdings: [], metrics: {} }))
       }
@@ -87,7 +89,7 @@ describe('App', () => {
 
     const { container } = render(<App />)
     fireEvent.click(screen.getByRole('button', { name: 'AAPL' }))
-    await screen.findByTestId('stock-chart')
+    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('AAPL:1'))
     fireEvent.click(screen.getByRole('button', { name: 'Account Overview / Orders' }))
     fireEvent.click(screen.getByRole('button', { name: 'Maximize account panel' }))
 
@@ -110,9 +112,7 @@ describe('App', () => {
   it('closes the sidebar when a stock is picked on small screens', async () => {
     vi.stubGlobal('fetch', vi.fn(url => {
       if (url === '/api/ib/status') return Promise.resolve(ok({ connected: false }))
-      if (url.startsWith('/api/stock/')) return Promise.resolve(ok([
-        { Date: '1900-01-01', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 },
-      ]))
+      if (url.startsWith('/api/stock/')) return Promise.resolve(ok(oneCandle()))
       return Promise.resolve(ok({}))
     }))
     vi.stubGlobal('matchMedia', vi.fn(query => ({
@@ -131,61 +131,7 @@ describe('App', () => {
     expect(sidebarSeparator).toHaveAttribute('tabindex', '0')
     fireEvent.click(screen.getByRole('button', { name: 'Select scanned stock' }))
     expect(sidebarSeparator).toHaveAttribute('tabindex', '-1')
-    expect(await screen.findByTestId('stock-chart')).toHaveTextContent('MSFT:1')
-  })
-
-  it('renders recent candles before AI and older history finish', async () => {
-    let historyCalls = 0
-    let predictionCalls = 0
-    const historyUrls = []
-    let resolvePrediction
-    let resolveBackfill
-    const prediction = new Promise(resolve => { resolvePrediction = resolve })
-    const backfill = new Promise(resolve => { resolveBackfill = resolve })
-
-    vi.stubGlobal('fetch', vi.fn(url => {
-      if (url === '/api/ib/status') return Promise.resolve(ok({ connected: false }))
-      if (url.startsWith('/api/fundamentals/')) return Promise.resolve(ok({}))
-      if (url.startsWith('/api/prediction/')) {
-        predictionCalls += 1
-        return prediction
-      }
-      if (url.startsWith('/api/stock/')) {
-        historyCalls += 1
-        historyUrls.push(url)
-        return historyCalls === 1
-          ? Promise.resolve(ok([{ Date: '2026-08-11', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 }]))
-          : backfill
-      }
-      return Promise.resolve(ok([]))
-    }))
-
-    render(<App />)
-    const input = screen.getByPlaceholderText(/Search ticker/i)
-    fireEvent.change(input, { target: { value: 'AAPL' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-
-    expect(await screen.findByTestId('stock-chart')).toHaveTextContent('1')
-    expect(screen.getByText('AI analyzing…')).toBeInTheDocument()
-    expect(screen.getByText('Loading older history…')).toBeInTheDocument()
-    expect(historyCalls).toBe(2)
-
-    await act(async () => {
-      resolvePrediction(ok({ status: 'insufficient_data' }))
-      resolveBackfill(ok([]))
-      await Promise.resolve()
-    })
-
-    expect(await screen.findByText('AI unavailable')).toBeInTheDocument()
-    await waitFor(() => expect(historyCalls).toBe(7))
-    expect(historyUrls.at(-1)).toContain('start_date=1900-01-01')
-    expect(historyUrls.at(-1)).not.toContain('end_date=1900-01-01')
-    expect(screen.queryByText('History partially loaded')).not.toBeInTheDocument()
-
-    fireEvent.change(input, { target: { value: 'AAPL' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => expect(predictionCalls).toBe(2))
-    expect(historyCalls).toBe(7)
+    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('MSFT:1'))
   })
 
   it('adapts full-history screener data into the chart cache', async () => {
@@ -204,39 +150,8 @@ describe('App', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cache scanned stock' }))
     fireEvent.click(screen.getByRole('button', { name: 'Select scanned stock' }))
 
-    expect(await screen.findByTestId('stock-chart')).toHaveTextContent('1')
+    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('MSFT:1'))
     expect(stockCalls).toBe(0)
-  })
-
-  it('continues backfill past one empty five-year window', async () => {
-    let historyCalls = 0
-    vi.stubGlobal('fetch', vi.fn(url => {
-      if (url === '/api/ib/status') return Promise.resolve(ok({ connected: false }))
-      if (url.startsWith('/api/fundamentals/')) return Promise.resolve(ok({}))
-      if (url.startsWith('/api/prediction/')) {
-        return Promise.resolve(ok({ status: 'success', recommendation: 'BUY', confidence: 80 }))
-      }
-      if (url.startsWith('/api/stock/')) {
-        historyCalls += 1
-        if (historyCalls === 1) {
-          return Promise.resolve(ok([{ Date: '2026-08-11', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 }]))
-        }
-        if (historyCalls === 4) {
-          return Promise.resolve(ok([{ Date: '2015-08-11', Open: 5, High: 7, Low: 4, Close: 6, Volume: 90 }]))
-        }
-        return Promise.resolve(ok([]))
-      }
-      return Promise.resolve(ok([]))
-    }))
-
-    render(<App />)
-    const input = screen.getByPlaceholderText(/Search ticker/i)
-    fireEvent.change(input, { target: { value: 'AAPL' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-
-    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('2'))
-    await waitFor(() => expect(historyCalls).toBe(10))
-    expect(screen.queryByText('Loading older history…')).not.toBeInTheDocument()
   })
 
   it('reports a stale recent refresh separately from history backfill', async () => {
@@ -257,54 +172,9 @@ describe('App', () => {
     now += 6 * 60 * 1000
     fireEvent.click(screen.getByRole('button', { name: 'Select scanned stock' }))
 
-    expect(await screen.findByTestId('stock-chart')).toHaveTextContent('1')
+    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('MSFT:1'))
     expect(await screen.findByText('Recent data refresh failed')).toBeInTheDocument()
     expect(screen.queryByText('History partially loaded')).not.toBeInTheDocument()
-  })
-
-  it('ignores a backfill response after selecting another symbol', async () => {
-    let aaplCalls = 0
-    let msftCalls = 0
-    let resolveAaplBackfill
-    const aaplBackfill = new Promise(resolve => { resolveAaplBackfill = resolve })
-    vi.stubGlobal('fetch', vi.fn(url => {
-      if (url === '/api/ib/status') return Promise.resolve(ok({ connected: false }))
-      if (url.startsWith('/api/fundamentals/')) return Promise.resolve(ok({}))
-      if (url.startsWith('/api/prediction/')) {
-        return Promise.resolve(ok({ status: 'success', recommendation: 'BUY', confidence: 80 }))
-      }
-      if (url.startsWith('/api/stock/AAPL')) {
-        aaplCalls += 1
-        return aaplCalls === 1
-          ? Promise.resolve(ok([{ Date: '2026-08-11', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 }]))
-          : aaplBackfill
-      }
-      if (url.startsWith('/api/stock/MSFT')) {
-        msftCalls += 1
-        return msftCalls === 1
-          ? Promise.resolve(ok([{ Date: '2026-08-11', Open: 20, High: 22, Low: 19, Close: 21, Volume: 200 }]))
-          : Promise.resolve(ok([]))
-      }
-      return Promise.resolve(ok([]))
-    }))
-
-    render(<App />)
-    let input = screen.getByPlaceholderText(/Search ticker/i)
-    fireEvent.change(input, { target: { value: 'AAPL' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('AAPL:1'))
-
-    input = screen.getByPlaceholderText(/Search ticker/i)
-    fireEvent.change(input, { target: { value: 'MSFT' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
-    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('MSFT:1'))
-
-    await act(async () => {
-      resolveAaplBackfill(ok([{ Date: '2015-08-11', Open: 5, High: 7, Low: 4, Close: 6, Volume: 90 }]))
-      await Promise.resolve()
-    })
-
-    expect(screen.getByTestId('stock-chart')).toHaveTextContent('MSFT:1')
   })
 })
 
@@ -610,9 +480,7 @@ describe('quick search', () => {
   it('reuses the shared symbol search and Enter selection', async () => {
     const fetchMock = stubFetch({
       '/api/symbols': () => Promise.resolve(ok([{ symbol: 'AAPL', description: 'Apple Inc.' }])),
-      '/api/stock/': () => Promise.resolve(ok([
-        { Date: '2026-08-11', Open: 10, High: 12, Low: 9, Close: 11, Volume: 100 },
-      ])),
+      '/api/stock/': () => Promise.resolve(ok(oneCandle())),
     })
     render(<App />)
     fireEvent.keyDown(document.body, { key: 'a' })
@@ -625,6 +493,6 @@ describe('quick search', () => {
 
     fireEvent.keyDown(seededField(), { key: 'ArrowDown' })
     fireEvent.keyDown(seededField(), { key: 'Enter' })
-    expect(await screen.findByTestId('stock-chart')).toHaveTextContent('AAPL:1')
+    await waitFor(() => expect(screen.getByTestId('stock-chart')).toHaveTextContent('AAPL:1'))
   })
 })

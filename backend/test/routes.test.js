@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { createRequire } = require('node:module');
+const http = require('node:http');
+const zlib = require('node:zlib');
 const { EventEmitter } = require('node:events');
 
 const IB_METHODS = [
@@ -16,7 +18,7 @@ const IB_METHODS = [
 
 // Run the actual route handlers with broker/process startup replaced, so no
 // test can contact a broker, launch Python, or submit a real order.
-function loadRoutes(fetch, env = {}) {
+function loadRoutes(fetch, env = {}, realExpress = null) {
   const routes = new Map();
   const timers = new Set();
   const logs = [];
@@ -26,6 +28,7 @@ function loadRoutes(fetch, env = {}) {
   }
   const express = Object.assign(() => app, { json() {}, static() {} });
   let ibInstance;
+  let python;
   class FakeIB extends EventEmitter {
     constructor(options) {
       super();
@@ -44,17 +47,17 @@ function loadRoutes(fetch, env = {}) {
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8'), {
     __dirname: path.join(__dirname, '..'),
     require(name) {
-      if (name === 'express') return express;
+      if (name === 'express') return realExpress || express;
       if (name === 'ib') return FakeIB;
       if (name === 'dotenv') return { config() {} };
-      if (name === 'child_process') return { spawn: () => Object.assign(new EventEmitter(), {
+      if (name === 'child_process') return { spawn: () => (python = Object.assign(new EventEmitter(), {
         stdout: new EventEmitter(), stderr: new EventEmitter(),
-      }) };
+      })) };
       return localRequire(name);
     },
-    process: { env: { DESKTOP_MODE: '1', BIND_HOST: '0.0.0.0', ...env }, on() {} },
+    process: { env: { DESKTOP_MODE: '1', BIND_HOST: '0.0.0.0', ...env }, on() {}, stderr: { write() {} } },
     console: Object.fromEntries(['log', 'warn', 'error'].map((level) => [level, (...args) => logs.push({ level, args })])),
-    fetch, AbortSignal, URL, setImmediate, clearImmediate,
+    fetch, AbortSignal, URL, performance, setImmediate, clearImmediate,
     setTimeout(fn, ms, ...args) {
       const id = setTimeout((...inner) => {
         timers.delete(id);
@@ -83,11 +86,37 @@ function loadRoutes(fetch, env = {}) {
   };
   request.ib = ibInstance;
   request.logs = logs;
+  request.python = python;
   request.close = () => {
     for (const id of timers) clearTimeout(id);
     timers.clear();
   };
   return request;
+}
+
+// The same routes behind real Express middleware on a loopback port, for
+// behaviour that only exists on the wire (compression, headers).
+async function serveRoutes(fetch) {
+  const actual = require('express');
+  let app;
+  const express = Object.assign(() => {
+    app = actual();
+    app.listen = () => {};
+    return app;
+  }, { json: actual.json, static: actual.static });
+  const { close } = loadRoutes(fetch, {}, express);
+  const server = http.createServer(app).listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  return {
+    get: (url, headers = {}) => new Promise((resolve, reject) => {
+      http.get({ port: server.address().port, host: '127.0.0.1', path: url, headers }, (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      }).on('error', reject);
+    }),
+    close: () => { close(); server.close(); },
+  };
 }
 
 function ibCalls(ib, name) {
@@ -535,5 +564,147 @@ describe('AI chat connection settings', () => {
     const { request } = setup(t);
     assert.equal((await request('get /api/settings', {}, local)).statusCode, 404);
     assert.equal((await request('put /api/settings', { IB_PORT: '1' }, local)).statusCode, 404);
+  });
+});
+
+describe('chart loading', () => {
+  const candles = JSON.stringify({
+    symbol: 'AAPL', revision: 'r1', complete: false, stale: false, warmup: 0,
+    t: Array.from({ length: 500 }, (_, i) => `d${i}`), c: Array.from({ length: 500 }, () => 101.25),
+  });
+  const analysis = (body = candles, init = {}) => new Response(body, {
+    headers: { 'Content-Type': 'application/json', 'Server-Timing': 'cache;dur=1.0, fetch;dur=0.0' }, ...init,
+  });
+
+  it('compresses candles and reports where the time went', async () => {
+    const bodies = [];
+    const api = await serveRoutes(async (_url, options) => {
+      bodies.push(JSON.parse(options.body));
+      return analysis();
+    });
+    try {
+      for (const [encoding, decode] of [['gzip', zlib.gunzipSync], ['br', zlib.brotliDecompressSync]]) {
+        const res = await api.get('/api/stock/AAPL?date_range=2y&chart_only=true', { 'Accept-Encoding': encoding });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers['content-encoding'], encoding);
+        assert.match(res.headers['content-type'], /application\/json/);
+        assert.ok(res.body.length < candles.length / 4);
+        assert.equal(decode(res.body).toString(), candles);
+        assert.match(res.headers['server-timing'], /cache;dur=1\.0, fetch;dur=0\.0, analysis;dur=[\d.]+/);
+      }
+      assert.equal(bodies[0].chart_only, true);
+      assert.equal(bodies[0].include_market_cap, false);
+    } finally {
+      api.close();
+    }
+  });
+
+  it('passes on the revision and fetch time that Screener rows are adopted with', async () => {
+    const api = await serveRoutes(async () => analysis('[]', {
+      headers: { 'X-History-Revision': 'r1', 'X-History-Synced-At': '1786546800.5' },
+    }));
+    try {
+      const { headers } = await api.get('/api/stock/AAPL?date_range=max');
+      assert.equal(headers['x-history-revision'], 'r1');
+      assert.equal(headers['x-history-synced-at'], '1786546800.5');
+    } finally {
+      api.close();
+    }
+  });
+
+  it('opens the connection to the analysis service as soon as that is up, not on the first chart', async () => {
+    const urls = [];
+    const request = loadRoutes(async (url) => { urls.push(url); throw new Error('ignored'); });
+    request.python.stderr.emit('data', Buffer.from('INFO:     Started server process [1]\n'));
+    assert.deepEqual(urls, []);
+    request.python.stderr.emit('data', Buffer.from('INFO:     Uvicorn running on http://127.0.0.1:8000\n'));
+    await flush();
+    assert.equal(urls.length, 1);
+    assert.match(urls[0], /\/health$/);
+    request.close();
+  });
+
+  it('reports the provider calls of a prediction', async () => {
+    const api = await serveRoutes(async () => analysis('{"status":"success"}', { headers: { 'Server-Timing': 'provider;desc="1"' } }));
+    try {
+      assert.equal((await api.get('/api/prediction/AAPL')).headers['server-timing'], 'provider;desc="1"');
+      assert.equal((await api.get('/api/prediction/AAPL')).headers['server-timing'], undefined); // cached here
+    } finally {
+      api.close();
+    }
+  });
+
+  it('keeps no copy of candles: every settled request reaches the analysis store', async () => {
+    let calls = 0;
+    const api = await serveRoutes(async () => { calls += 1; return analysis(); });
+    try {
+      for (const query of ['date_range=2y&chart_only=true', 'date_range=max']) {
+        calls = 0;
+        await api.get(`/api/stock/AAPL?${query}`);
+        await api.get(`/api/stock/AAPL?${query}`);
+        assert.equal(calls, 2);
+      }
+    } finally {
+      api.close();
+    }
+  });
+
+  it('coalesces identical requests in flight, including failures, then recovers', async () => {
+    const calls = [];
+    const pending = [];
+    const release = (response) => pending.shift()(response);
+    const api = await serveRoutes((url, options) => {
+      calls.push([url, JSON.parse(options.body)]);
+      return new Promise((resolve) => { pending.push(resolve); });
+    });
+    const until = async (done) => {
+      for (const deadline = Date.now() + 2000; !done();) {
+        assert.ok(Date.now() < deadline, 'timed out waiting for the upstream request');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+    try {
+      for (const path of ['/api/stock/AAPL?date_range=2y&chart_only=true', '/api/prediction/AAPL']) {
+        calls.length = 0;
+        const failing = [api.get(path), api.get(path), api.get(path)];
+        await until(() => calls.length === 1);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(calls.length, 1);
+        release(analysis('{"detail":"provider down"}', { status: 500 }));
+        for (const res of await Promise.all(failing)) {
+          assert.equal(res.status, 502);
+          assert.deepEqual(JSON.parse(res.body), { error: 'provider down' });
+        }
+        const retry = api.get(path);
+        await until(() => calls.length === 2);
+        release(analysis());
+        assert.equal((await retry).status, 200);
+      }
+      calls.length = 0;
+      const different = [api.get('/api/stock/AAPL?chart_only=true'), api.get('/api/stock/MSFT?chart_only=true')];
+      await until(() => calls.length === 2);
+      release(analysis());
+      release(analysis());
+      await Promise.all(different);
+    } finally {
+      api.close();
+    }
+  });
+
+  it('bounds the remaining response cache by evicting the least recently used entry', async () => {
+    let calls = 0;
+    const request = loadRoutes(async () => { calls += 1; return new Response('{"sector":"Tech"}'); });
+    const load = (symbol) => request('get /api/fundamentals/:symbol', {}, { params: { symbol } });
+    await load('KEEP');
+    await load('OLD');
+    for (let i = 0; i < 499; i += 1) {
+      await load(`S${i}`);
+      if (i === 400) await load('KEEP');
+    }
+    assert.equal(calls, 501);
+    await load('KEEP');
+    assert.equal(calls, 501);
+    await load('OLD');
+    assert.equal(calls, 502);
   });
 });

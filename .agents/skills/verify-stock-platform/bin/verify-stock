@@ -82,7 +82,7 @@ cmd_up() {
   # IB_* are process env, which dotenv never overrides: the instance can never
   # reach a real Gateway/TWS, so Paper Mode is active and no live order can route.
   ( cd "$REPO/backend" && BACKEND_PORT="$bport" PYTHON_SERVICE_URL="http://127.0.0.1:$pport" \
-      ENV_FILE="$run/backend.env" MODEL_CACHE_DIR="$run/model_cache" \
+      ENV_FILE="$run/backend.env" MODEL_CACHE_DIR="$run/model_cache" OHLCV_CACHE_DIR="$run/ohlcv_cache" \
       IB_HOST=127.0.0.1 IB_PORT=9 IB_CLIENT_ID=917 \
       exec setsid node server.js ) </dev/null >"$run/backend.log" 2>&1 &
   local bpid=$!
@@ -159,7 +159,7 @@ cmd_open() {
 cmd_chart_ready() {
   load_run
   local sym="${1:-}" fn tries=0
-  fn="(()=>{const s=document.querySelector('.instrument-symbol')?.textContent;if(!s||('$sym'&&s!=='$sym'))return false;if(!document.querySelector('.app-topbar')?.innerText.includes('DATA POINTS'))return false;return ![...document.querySelectorAll('.chart-load-status span')].some(e=>!e.classList.contains('is-warning'))})()"
+  fn="(()=>{const s=document.querySelector('.instrument-symbol')?.textContent;if(!s||('$sym'&&s!=='$sym'))return false;if(!document.querySelector('.app-topbar')?.innerText.includes('DATA POINTS'))return false;if(!document.querySelector('.app-topbar').innerText.includes('AI SIGNAL')&&!document.querySelector('.chart-load-status .is-warning'))return false;return ![...document.querySelectorAll('.chart-load-status span')].some(e=>!e.classList.contains('is-warning'))})()"
   until cmd_ab wait --fn "$fn" >/dev/null 2>&1; do
     (( ++tries < 4 )) || { log "chart not ready after ~100 s"; cmd_ab eval "document.querySelector('.app-topbar')?.innerText.replace(/\n/g,' | ')"; return 1; }
   done

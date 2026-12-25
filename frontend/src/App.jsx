@@ -14,13 +14,17 @@ import PanelCloseButton from '../component/PanelCloseButton';
 import { isDesktopApp, isGitHubPages } from './environment';
 import { generateNvdaMockData } from './mockData';
 import { useTranslation } from './i18n/useTranslation';
-import { mergeStockData, olderDailyWindow, recentDailyWindow } from './chartLoading';
+import { createHistoryLoader, NoDataError } from './historyLoader';
+import { createHistoryStore } from './historyStore';
+import { createPrewarmer, STARTER_SYMBOLS } from './prewarm';
+import { afterPaint, whenIdle } from './afterPaint';
+import { fromRows } from './candles';
+import { startChartTiming } from './chartTiming';
+import useChartRows from './hooks/useChartRows';
 import usePersistedState from './hooks/usePersistedState';
 import usePaperAccount from './usePaperAccount';
 import { PAPER_MODE_KEY } from './paperAccount';
 
-const RECENT_CACHE_TTL = 5 * 60 * 1000;
-const HISTORY_FLOOR_DATE = '1900-01-01';
 const SIDEBAR_DEFAULT_WIDTH = 380;
 const SIDEBAR_MIN_WIDTH = 280;
 const SIDEBAR_MAX_WIDTH = 760;
@@ -40,10 +44,6 @@ const getTopbarHeight = () => {
   return topbar ? topbar.offsetHeight : APP_TOPBAR_HEIGHT;
 };
 
-function stockDataCacheKey(symbol, interval) {
-  return `${String(symbol || '').trim().toUpperCase()}-${interval}`;
-}
-
 async function fetchJson(url, signal) {
   const response = await fetch(url, { signal });
   const data = await response.json();
@@ -55,7 +55,10 @@ function App() {
   const { t } = useTranslation();
 
   const [selectedStock, setSelectedStock] = useState(null);
-  const [stockData, setStockData] = useState([]);
+  const [history, setHistory] = useState(null);
+  const [isMock, setIsMock] = useState(false);
+  const [loadId, setLoadId] = useState(0); // counts chart loads, also of the same stock
+  const [chartPending, setChartPending] = useState(false); // including silent refreshes
   const [currentInterval, setCurrentInterval] = useState('1d');
   const [activeSidebar, setActiveSidebar] = useState(null);
   const [accountPanelTab, setAccountPanelTab] = useState('portfolio');
@@ -66,7 +69,6 @@ function App() {
   const [aiLoadState, setAiLoadState] = useState('idle');
   const [historyLoadState, setHistoryLoadState] = useState('idle');
   const [recentLoadState, setRecentLoadState] = useState('idle');
-  const [isMock, setIsMock] = useState(false);
   const [aiConnectionVersion, setAiConnectionVersion] = useState(0);
   const [ibConnected, setIbConnected] = useState(false);
   const [modePreference, setModePreference] = usePersistedState(PAPER_MODE_KEY, 'live');
@@ -89,7 +91,11 @@ function App() {
   const [isAccountPanelMaximized, setIsAccountPanelMaximized] = useState(false);
   const [quickSearchTerm, setQuickSearchTerm] = useState(null);
   const accountPanelMaximizeRef = useRef(null);
-  const stockDataCacheRef = useRef(new Map());
+  const [historyLoader] = useState(() => createHistoryLoader({ store: createHistoryStore(), fetchJson }));
+  const [startPrewarming] = useState(() => createPrewarmer(historyLoader.prewarm));
+  const { rows: stockData, truncated } = useChartRows(history, currentInterval);
+  // What waits for candles to be painted: { load, backfill, interval } callbacks.
+  const whenPaintedRef = useRef({});
   const loadAbortRef = useRef(null);
   const orderModificationCommittedRef = useRef(false);
   const sidebarRef = useRef(null);
@@ -320,17 +326,6 @@ function App() {
     event.currentTarget.parentElement?.querySelector(`#${nextTab}-tab`)?.focus();
   };
 
-  const rememberStockData = (symbol, interval, data, meta = {}) => {
-    if (!symbol || !Array.isArray(data) || data.length === 0) return;
-    const entry = {
-      data,
-      recentTimestamp: meta.recentTimestamp ?? Date.now(),
-      complete: meta.complete === true,
-    };
-    stockDataCacheRef.current.set(stockDataCacheKey(symbol, interval), entry);
-    return entry;
-  };
-
   const fetchFundamentals = async (stock, signal) => {
     if (isGitHubPages()) return;
     try {
@@ -355,174 +350,72 @@ function App() {
     }
   };
 
-  const fetchBackfill = async (symbol, interval, seedData, signal, recentTimestamp) => {
-    setHistoryLoadState('loading');
-    let merged = seedData;
-    let beforeDate = merged[0]?.Date;
-    let sameWindowAttempts = 0;
-    let emptyWindows = 0;
-
-    try {
-      while (beforeDate && !signal.aborted) {
-        const window = olderDailyWindow(beforeDate);
-        const startDate = emptyWindows >= 2 || window.startDate < HISTORY_FLOOR_DATE
-          ? HISTORY_FLOOR_DATE
-          : window.startDate;
-        const endDate = window.endDate;
-        const atHistoryFloor = startDate === HISTORY_FLOOR_DATE;
-        const params = new URLSearchParams({
-          date_range: 'max',
-          interval,
-          auto_predict: 'false',
-          chart_only: 'true',
-          start_date: startDate,
-          end_date: endDate,
-        });
-        const batch = await fetchJson(`/api/stock/${symbol}?${params}`, signal);
-        if (signal.aborted) return;
-        const next = Array.isArray(batch) ? mergeStockData(batch, merged) : merged;
-        if (!Array.isArray(batch) || batch.length === 0 || next.length === merged.length) {
-          sameWindowAttempts += 1;
-          if (sameWindowAttempts < 2) continue;
-          sameWindowAttempts = 0;
-          if (atHistoryFloor) {
-            if (signal.aborted) return;
-            rememberStockData(symbol, interval, merged, { recentTimestamp, complete: true });
-            if (signal.aborted) return;
-            setHistoryLoadState('idle');
-            return;
-          }
-          emptyWindows += 1;
-          beforeDate = startDate;
-          continue;
-        }
-        sameWindowAttempts = 0;
-        emptyWindows = 0;
-        merged = next;
-        beforeDate = merged[0].Date;
-        if (signal.aborted) return;
-        setStockData(merged);
-        if (signal.aborted) return;
-        const complete = atHistoryFloor;
-        rememberStockData(symbol, interval, merged, { recentTimestamp, complete });
-        if (complete) {
-          if (signal.aborted) return;
-          setHistoryLoadState('idle');
-          return;
-        }
-      }
-
-      if (!signal.aborted) setHistoryLoadState('error');
-    } catch {
-      if (!signal.aborted) setHistoryLoadState('error');
-    }
-  };
-
-  const fetchStockData = async (stock, interval = '1d', includeFundamentals = false) => {
+  // Daily candles serve every interval, so this runs once per selected stock.
+  const openChart = async (stock) => {
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
     const { signal } = controller;
+    whenPaintedRef.current = {};
+    setLoadId(id => id + 1);
 
     setError(null);
-    setCurrentInterval(interval);
     setAiPrediction(null);
     setAiLoadState('idle');
     setHistoryLoadState('idle');
     setRecentLoadState('idle');
-    if (includeFundamentals) void fetchFundamentals(stock, signal);
 
+    if (isGitHubPages()) {
+      const mockData = generateNvdaMockData();
+      setHistory(fromRows(stock.symbol, mockData));
+      setIsMock(true);
+      const prediction = mockData.find(item => item.prediction)?.prediction;
+      if (prediction) setAiPrediction(prediction);
+      return;
+    }
+
+    setHistory(null);
+    setLoading(true);
+    setChartPending(true);
+    const finishLoadTiming = startChartTiming('chart-load');
+    let finishBackfillTiming = null;
+    let shown = false;
     try {
-      if (isGitHubPages()) {
-        const mockData = generateNvdaMockData();
-        setStockData(mockData);
-        setIsMock(true);
-        const prediction = mockData.find(item => item.prediction)?.prediction;
-        if (prediction) setAiPrediction(prediction);
-        setLoading(false);
-        return;
-      }
-
-      const suppliedData = (
-        Array.isArray(stock?.chartData) &&
-        stock.chartData.length > 0 &&
-        stock.chartDataMeta?.interval === interval
-      ) ? mergeStockData(stock.chartData) : null;
-      const suppliedPrediction = stock?.chartData?.find(item => item.prediction)?.prediction;
-      let cached = stockDataCacheRef.current.get(stockDataCacheKey(stock.symbol, interval));
-
-      if (suppliedData?.length) {
-        cached = rememberStockData(stock.symbol, interval, suppliedData, {
-          complete: stock.chartDataMeta?.dateRange === 'max',
-        });
-        if (suppliedPrediction) setAiPrediction(suppliedPrediction);
-      }
-
-      setIsMock(false);
-      if (cached?.data?.length) {
-        setStockData(cached.data);
-        setLoading(false);
-      } else {
-        setStockData([]);
-        setLoading(true);
-      }
-
-      const cacheIsFresh = cached
-        && Date.now() - cached.recentTimestamp < RECENT_CACHE_TTL;
-      let loaded = cached;
-
-      if (!cacheIsFresh) {
-        const params = new URLSearchParams({
-          date_range: interval === '1d' ? '2y' : 'max',
-          interval,
-          auto_predict: 'false',
-          chart_only: 'true',
-        });
-        if (interval === '1d') {
-          const { startDate, endDate } = recentDailyWindow();
-          params.set('start_date', startDate);
-          params.set('end_date', endDate);
-        }
-
-        const recent = await fetchJson(`/api/stock/${stock.symbol}?${params}`, signal);
-        if (signal.aborted) return;
-        if (!Array.isArray(recent) || recent.length === 0) {
-          throw new Error(t('noDataFound', { symbol: stock.symbol }));
-        }
-
-        const merged = mergeStockData(cached?.data, recent);
-        loaded = rememberStockData(stock.symbol, interval, merged, {
-          complete: interval !== '1d' || cached?.complete,
-        });
-        setStockData(merged);
-        setLoading(false);
-      }
-
-      if (signal.aborted || !loaded?.data?.length) return;
-      void fetchPrediction(stock.symbol, signal);
-      if (interval === '1d' && !loaded.complete) {
-        void fetchBackfill(
-          stock.symbol,
-          interval,
-          loaded.data,
-          signal,
-          loaded.recentTimestamp,
-        );
-      }
-    } catch (fetchError) {
+      await historyLoader.open(stock.symbol, {
+        signal,
+        onUpdate: (update) => {
+          if (update.history) {
+            setHistory(update.history);
+            setLoading(false);
+          }
+          if (update.refresh) setRecentLoadState(update.refresh);
+          if (update.backfill) {
+            setHistoryLoadState(update.backfill);
+            if (update.backfill === 'loading') finishBackfillTiming = startChartTiming('backfill');
+            if (update.backfill === 'idle') whenPaintedRef.current.backfill = finishBackfillTiming;
+          }
+          if (!update.history || shown) return undefined;
+          shown = true;
+          // Everything else would compete with the first candles for the
+          // provider and the main thread.
+          return new Promise(resolve => {
+            whenPaintedRef.current.load = (detail) => {
+              finishLoadTiming({ ...detail, source: update.source });
+              void fetchFundamentals(stock, signal);
+              void fetchPrediction(stock.symbol, signal);
+              resolve();
+            };
+          });
+        },
+      });
+      if (!signal.aborted) setChartPending(false);
+    } catch (loadError) {
       if (signal.aborted) return;
-      console.error('Error fetching stock data:', fetchError);
-      const fallback = stockDataCacheRef.current.get(stockDataCacheKey(stock.symbol, interval));
-      if (fallback?.data?.length) {
-        setRecentLoadState('error');
-        void fetchPrediction(stock.symbol, signal);
-        if (interval === '1d' && !fallback.complete) {
-          void fetchBackfill(stock.symbol, interval, fallback.data, signal, fallback.recentTimestamp);
-        }
-      } else {
-        setStockData([]);
-        setError(fetchError.message || t('failedToLoadStockData'));
-      }
+      setChartPending(false);
+      console.error('Error fetching stock data:', loadError);
+      setError(loadError instanceof NoDataError
+        ? t('noDataFound', { symbol: stock.symbol })
+        : loadError.message || t('failedToLoadStockData'));
       setLoading(false);
     }
   };
@@ -535,7 +428,7 @@ function App() {
     setFundamentals(null);
     setShowFundamentals(false);
     setBacktestTrades(null);
-    void fetchStockData(stock, currentInterval, true);
+    void openChart(stock);
   };
 
   // Picking a stock from a sidebar dialog must reveal the chart: on small
@@ -549,13 +442,46 @@ function App() {
   };
 
   const handleIntervalChange = (interval) => {
+    if (interval === currentInterval) return;
     setBacktestTrades(null);
-    if (selectedStock) {
-      void fetchStockData(selectedStock, interval);
-    }
+    if (stockData.length > 0) whenPaintedRef.current.interval = startChartTiming('interval-switch');
+    setCurrentInterval(interval);
   };
 
+  // Effects of a child run before those of its parent, so by now StockChart has
+  // handed these candles to the canvas. Extending a chart that is already on
+  // screen changes neither key, so it cannot postpone the callbacks.
+  const chartKey = history && stockData.length > 0 ? `${loadId} ${currentInterval}` : null;
+  const fullChartKey = history?.complete && !truncated ? chartKey : null;
+  const paintDetailRef = useRef(null);
+  useEffect(() => {
+    paintDetailRef.current = { symbol: history?.symbol, interval: currentInterval, candles: stockData.length };
+  }, [history, currentInterval, stockData]);
+  const settlePainted = (...names) => afterPaint(() => {
+    for (const name of names) {
+      const callback = whenPaintedRef.current[name];
+      delete whenPaintedRef.current[name];
+      callback?.(paintDetailRef.current);
+    }
+  });
+  useEffect(() => (chartKey === null ? undefined : settlePainted('load', 'interval')), [chartKey]);
+  useEffect(() => (fullChartKey === null ? undefined : settlePainted('backfill')), [fullChartKey]);
+
   useEffect(() => () => loadAbortRef.current?.abort(), []);
+
+  useEffect(() => { void historyLoader.preload(); }, [historyLoader]);
+
+  const [chartMounted, setChartMounted] = useState(false);
+  useEffect(() => whenIdle(() => setChartMounted(true)), []);
+  const chartVisible = Boolean(selectedStock) && (loading || stockData.length > 0);
+
+  // Pre-warm only while nothing the user asked for is loading. Selecting a stock
+  // or an interval stops it, aborts its request and restarts the wait.
+  const chartBusy = chartPending || aiLoadState === 'loading';
+  useEffect(() => {
+    if (chartBusy || isGitHubPages()) return;
+    return startPrewarming();
+  }, [chartBusy, startPrewarming, loadId, currentInterval]);
 
   const handleOrderPriceDrag = useCallback((order, price) => {
     orderModificationCommittedRef.current = false;
@@ -908,7 +834,7 @@ function App() {
                   {t('searchForTicker')}
                 </div>
                 <div className="starter-tickers" role="group" aria-label={t('exploreTicker')}>
-                  {(isGitHubPages() ? ['NVDA'] : ['AAPL', 'MSFT', 'NVDA', 'SPY']).map(symbol => (
+                  {(isGitHubPages() ? ['NVDA'] : STARTER_SYMBOLS).map(symbol => (
                     <button key={symbol} onClick={() => handleStockSelect({ symbol })}>
                       <span>{symbol}</span><span aria-hidden="true">↗</span>
                     </button>
@@ -958,17 +884,14 @@ function App() {
               </div>
             )}
 
-            {loading && stockData.length === 0 && (
-              <div className="app-empty-state">
-                <div className="empty-state-icon">⏳</div>
-                <div className="empty-state-title">{t('loadingMarketData')}</div>
-              </div>
-            )}
-
-            {stockData.length > 0 && (
-              <div className="chart-container">
+            {/* One chart for the whole session: created while the start page is
+                idle, then only ever updated. Creating it takes longer than
+                showing a cached stock. */}
+            {(chartMounted || selectedStock) && (
+              <div className="chart-container" style={chartVisible ? undefined : { visibility: 'hidden' }} inert={!chartVisible}>
                 <StockChart
                   stockData={stockData}
+                  loading={loading}
                   stockSymbol={selectedStock?.symbol}
                   currentInterval={currentInterval}
                   onIntervalChange={handleIntervalChange}
@@ -1139,12 +1062,7 @@ function App() {
             isOpen={activeSidebar === 'screener'}
             onClose={() => setActiveSidebar(null)}
             onStockSelect={handleSidebarStockSelect}
-            onStockDataScanned={(symbol, data, meta) => rememberStockData(
-              symbol,
-              meta?.interval || '1d',
-              data,
-              { complete: meta?.dateRange === 'max' },
-            )}
+            onStockDataScanned={historyLoader.adopt}
           />
           <BacktestDialog
             isOpen={activeSidebar === 'backtest'}

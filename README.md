@@ -125,7 +125,7 @@ the UI too).
 | `PATCH` | `/api/orders/:orderRef` | Modify an open order |
 | `POST` | `/api/orders/:orderRef/cancel` | Cancel an open order |
 
-Stock requests accept `date_range`, `interval`, and `auto_predict` query parameters. Market-data and symbol-search responses use a five-minute in-memory cache.
+Stock requests accept `date_range`, `interval`, and `auto_predict` query parameters. `chart_only=true` returns compact columnar candles (`t`, `o`, `h`, `l`, `c`, `v`) without indicators; the chart computes moving averages and resamples weekly and monthly candles itself. Daily candles are kept in a SQLite store shared by charts, AI prediction, and Screener (about 1,000 symbols or 250 MB, least recently used evicted) and refreshed incrementally after five minutes; the browser keeps up to 200 symbols in IndexedDB. Symbol-search and prediction responses use a five-minute in-memory cache.
 
 ## Tests
 
@@ -177,7 +177,7 @@ Notes:
 - Open **Settings** in the desktop top bar to configure IB Gateway/TWS, Finnhub, and the OpenAI-compatible provider. Values are saved to `%APPDATA%\Stock Analysis Platform\.env`. The AI chat connection applies immediately; other settings take effect after restarting the app.
 - API keys are write-only in the Settings panel: saved values are never returned to the renderer. Leaving a key blank preserves it. The installer never bundles local secrets or model artifacts.
 - Settings in development continue to come from `backend/.env`; the general settings API is disabled outside the loopback-only desktop mode, while the AI chat connection is editable from Settings in the browser too.
-- Model cache and backtests work the same in the packaged app: models are stored under `<userData>\model_cache`.
+- Model cache and backtests work the same in the packaged app: models are stored under `<userData>\model_cache` and candles under `<userData>\ohlcv_cache`.
 - In desktop mode the backend binds `127.0.0.1` and disables permissive CORS; the browser-based web workflow keeps its original `0.0.0.0`/CORS behavior.
 - `npm run dist` installs PyInstaller and `electron/` dependencies automatically on first run.
 
@@ -186,7 +186,7 @@ Notes:
 - The API has no authentication and is intended for local development.
 - Live Mode orders reach the configured IB account. When IB Gateway/TWS is disconnected, the app forces Paper Mode and keeps its simulated cash account in browser `localStorage`; paper orders are never synchronized to IB.
 - Set `IB_CLIENT_ID=0` if the app must bind and display manually created TWS/IBKR open orders.
-- ML labels use a 22-trading-day forward return above 5%. Bars without a known forward return are excluded from training, and a 22-bar gap separates training and evaluation data. Models are cached per symbol for four hours under `analysis/model_cache/`; cache writes are atomic and older cache formats are ignored.
+- ML labels use a 22-trading-day forward return above 5%. Bars without a known forward return are excluded from training, and a 22-bar gap separates training and evaluation data. Models are cached per symbol for four hours under `analysis/model_cache/`; cache writes are atomic and older cache formats are ignored. Daily candles are cached in `analysis/cache/` (override with `OHLCV_CACHE_DIR`).
 - AI chat uses only the chart payload already loaded in the UI (OHLCV, MAs, fundamentals, RF prediction). It does not fetch live news or place trades, and responses are informational only.
 - Python service output must remain valid JSON on stdout; write diagnostics to stderr.
 

@@ -9,6 +9,7 @@ __pycache__/
 .tmp/
 *.pyc
 analysis/model_cache/
+analysis/cache/
 run-project.bat
 .worktrees/
 .superpowers/
